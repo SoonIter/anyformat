@@ -1,0 +1,11 @@
+# A virtual uv workspace for developing the Python bindings. The published
+# packages are defined in bindings/python/<family>/pyproject.toml.
+
+[tool.uv.workspace]
+members = ["bindings/python/*"]
+
+[dependency-groups]
+dev = ["maturin>=1.16,<2", "pytest>=9.2"]
+
+[tool.pytest.ini_options]
+testpaths = ["bindings/python"]

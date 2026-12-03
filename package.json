@@ -1,0 +1,18 @@
+{
+  "name": "anyformat-monorepo",
+  "private": true,
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@12.18.0",
+  "scripts": {
+    "build": "turbo run build",
+    "build:debug": "turbo run build:debug",
+    "test": "turbo run test test:rust",
+    "lint": "turbo run lint:rust fmt:check",
+    "fmt:check": "cargo fmt --all --check",
+    "lint:rust": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "test:rust": "cargo test --workspace --locked"
+  },
+  "devDependencies": {
+    "turbo": "catalog:"
+  }
+}

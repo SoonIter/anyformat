@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = [
+    "bindings/node/audio",
+    "bindings/node/font",
+    "bindings/node/image",
+    "bindings/node/office",
+    "bindings/node/pdf",
+    "bindings/node/video",
+    "bindings/python/audio",
+    "bindings/python/font",
+    "bindings/python/image",
+    "bindings/python/office",
+    "bindings/python/pdf",
+    "bindings/python/video",
+    "crates/*",
+]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/swc-project/anyformat"
+rust-version = "1.88"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyformat_audio = { path = "crates/anyformat_audio" }
+anyformat_core = { path = "crates/anyformat_core" }
+anyformat_font = { path = "crates/anyformat_font" }
+anyformat_image = { path = "crates/anyformat_image" }
+anyformat_office = { path = "crates/anyformat_office" }
+anyformat_pdf = { path = "crates/anyformat_pdf" }
+anyformat_video = { path = "crates/anyformat_video" }
+
+napi = { version = "3.16.3", default-features = false, features = ["napi4"] }
+napi-build = "2.7.0"
+napi-derive = "3.7.2"
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+pyo3-build-config = "0.30.1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = "symbols"

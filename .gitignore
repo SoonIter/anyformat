@@ -1,0 +1,29 @@
+# Rust
+/target/
+
+# Node
+node_modules/
+*.node
+*.tgz
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.egg-info/
+.pytest_cache/
+dist/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+
+# napi-rs CLI temporary files
+.*.napi-stage-*/
+.napi-rs-filesystem-reconciliation.*
+
+# Turborepo
+.turbo/

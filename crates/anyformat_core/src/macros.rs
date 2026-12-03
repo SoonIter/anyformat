@@ -1,0 +1,66 @@
+/// Defines a format enum with a stable lowercase identifier and a MIME type
+/// for each variant.
+///
+/// The bindings expose the identifier (`as_str`) to JavaScript and Python, so
+/// do not change an identifier after it is published.
+///
+/// ```
+/// anyformat_core::define_formats! {
+///     /// A test format.
+///     pub enum TestFormat {
+///         /// Portable Network Graphics.
+///         Png => ("png", "image/png"),
+///     }
+/// }
+///
+/// assert_eq!(TestFormat::Png.as_str(), "png");
+/// assert_eq!(TestFormat::Png.mime_type(), "image/png");
+/// assert_eq!(TestFormat::ALL, &[TestFormat::Png]);
+/// ```
+#[macro_export]
+macro_rules! define_formats {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident => ($id:literal, $mime:literal),
+            )+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        $vis enum $name {
+            $(
+                $(#[$variant_meta])*
+                $variant,
+            )+
+        }
+
+        impl $name {
+            /// Every format in this enum.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            /// Returns the stable lowercase identifier of the format.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $id,)+
+                }
+            }
+
+            /// Returns the most common MIME type of the format.
+            pub const fn mime_type(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $mime,)+
+                }
+            }
+        }
+
+        impl ::core::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}

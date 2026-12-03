@@ -1,0 +1,26 @@
+name: Set up the toolchains
+description: Install Rust, Node.js, and pnpm, restore the caches, and install the workspace.
+
+runs:
+  using: composite
+  steps:
+    - name: Install the Rust toolchain
+      shell: bash
+      run: rustup toolchain install
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ github.job }}
+    - uses: pnpm/action-setup@v6
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        cache: pnpm
+    - name: Restore the Turborepo cache
+      uses: actions/cache@v6
+      with:
+        path: .turbo/cache
+        key: turbo-${{ runner.os }}-${{ github.job }}-${{ github.sha }}
+        restore-keys: turbo-${{ runner.os }}-${{ github.job }}-
+    - name: Install workspace packages
+      shell: bash
+      run: pnpm install --frozen-lockfile

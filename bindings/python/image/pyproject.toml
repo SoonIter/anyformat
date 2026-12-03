@@ -1,0 +1,31 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "anyformat-image"
+description = "High-performance image processing for Python"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+]
+
+[project.urls]
+Repository = "https://github.com/swc-project/anyformat"
+
+[tool.maturin]
+module-name = "anyformat_image"
+
+[tool.uv]
+# Rebuild the extension when Rust sources change.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*.rs" },
+    { file = "../../../Cargo.toml" },
+    { file = "../../../crates/**/*.rs" },
+]

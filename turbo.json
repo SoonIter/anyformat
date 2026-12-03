@@ -1,0 +1,85 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "ui": "stream",
+  "envMode": "loose",
+  "globalDependencies": [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+    "rust-toolchain.toml"
+  ],
+  "globalEnv": [
+    "CARGO_BUILD_TARGET",
+    "CARGO_PROFILE_*",
+    "RUSTFLAGS",
+    "PYO3_*"
+  ],
+  "tasks": {
+    "build": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/**"
+      ],
+      "outputs": [
+        "*.node",
+        "index.js",
+        "index.d.ts",
+        "dist/**"
+      ]
+    },
+    "build:debug": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/**"
+      ],
+      "outputs": [
+        "*.node",
+        "index.js",
+        "index.d.ts"
+      ]
+    },
+    "test": {
+      "dependsOn": [
+        "build:debug"
+      ],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/**",
+        "$TURBO_ROOT$/pyproject.toml",
+        "$TURBO_ROOT$/uv.lock"
+      ],
+      "outputs": []
+    },
+    "//#fmt:check": {
+      "inputs": [
+        "crates/**/*.rs",
+        "bindings/**/*.rs",
+        "!**/node_modules/**",
+        "rustfmt.toml"
+      ],
+      "outputs": []
+    },
+    "//#lint:rust": {
+      "inputs": [
+        "crates/**/*.rs",
+        "bindings/**/*.rs",
+        "!**/node_modules/**",
+        "Cargo.toml",
+        "crates/*/Cargo.toml",
+        "bindings/*/*/Cargo.toml"
+      ],
+      "outputs": []
+    },
+    "//#test:rust": {
+      "inputs": [
+        "crates/**/*.rs",
+        "bindings/**/*.rs",
+        "!**/node_modules/**",
+        "Cargo.toml",
+        "crates/*/Cargo.toml",
+        "bindings/*/*/Cargo.toml"
+      ],
+      "outputs": []
+    }
+  }
+}

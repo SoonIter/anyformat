@@ -1,0 +1,7 @@
+[env]
+# The Python binding crates are always built as abi3 extension modules. These
+# settings let plain `cargo build`, `cargo test`, and `cargo clippy` runs
+# build them without a Python interpreter and without linking libpython.
+# maturin overrides them with the configuration of the target interpreter.
+PYO3_BUILD_EXTENSION_MODULE = "1"
+PYO3_NO_PYTHON = "1"
