@@ -10,3 +10,6 @@ version.workspace = true
 
 [dependencies]
 anyformat_core = { workspace = true }
+crc32fast = { workspace = true }
+flate2 = { workspace = true }
+png = { workspace = true }

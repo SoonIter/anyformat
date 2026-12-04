@@ -2,7 +2,16 @@
 
 #![deny(clippy::all)]
 
-use anyformat_image::ImageFormat;
+use anyformat_image::compare::{
+    Algorithm, CompareImagesOptions, DiffOutput, ImageInput as CoreImageInput,
+};
+use anyformat_image::png::{
+    PngCompression, PngDecodeOptions, PngEncodeColorType, PngEncodeOptions, PngFilter,
+};
+use anyformat_image::{
+    CompareInput, FormatDetails, ImageError, ImageFormat, Orientation, PixelFormat,
+};
+use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 /// A format identified by `detect`.
@@ -39,4 +48,979 @@ pub fn supported_formats() -> Vec<&'static str> {
         .copied()
         .map(ImageFormat::as_str)
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// An error of the binding: an error of the family crate, or a JavaScript
+/// argument that has a bad value.
+pub enum BindingError {
+    Image(ImageError),
+    Argument(String),
+}
+
+impl From<ImageError> for BindingError {
+    fn from(error: ImageError) -> Self {
+        Self::Image(error)
+    }
+}
+
+type BindingResult<T> = std::result::Result<T, BindingError>;
+
+fn argument(message: impl Into<String>) -> BindingError {
+    BindingError::Argument(message.into())
+}
+
+fn dimensions_object(env: &Env, dimensions: anyformat_image::Dimensions) -> Result<Object<'_>> {
+    let mut object = Object::new(env)?;
+    object.set_named_property("width", dimensions.width)?;
+    object.set_named_property("height", dimensions.height)?;
+    Ok(object)
+}
+
+/// Makes a JavaScript `Error` with a `code` property, and the `format`,
+/// `input`, `expected`, and `actual` properties when they apply.
+fn to_js_error(env: &Env, error: BindingError) -> Error {
+    let build = || -> Result<Error> {
+        let (code, message) = match &error {
+            BindingError::Image(error) => (error.code(), error.to_string()),
+            BindingError::Argument(message) => ("ERR_INVALID_ARG_VALUE", message.clone()),
+        };
+        let mut object = env.create_error(Error::from_reason(message))?;
+        object.set_named_property("code", code)?;
+        if let BindingError::Image(error) = &error {
+            if let Some(format) = error.format() {
+                object.set_named_property("format", format.as_str())?;
+            }
+            if let Some(input) = error.input() {
+                object.set_named_property("input", input.as_str())?;
+            }
+            if let ImageError::SizeMismatch { expected, actual } = error.without_input() {
+                object.set_named_property("expected", dimensions_object(env, *expected)?)?;
+                object.set_named_property("actual", dimensions_object(env, *actual)?)?;
+            }
+        }
+        Ok(Error::from(object.to_unknown()))
+    };
+    build().unwrap_or_else(|error| error)
+}
+
+fn sync_result<T>(env: &Env, result: BindingResult<T>) -> Result<T> {
+    result.map_err(|error| to_js_error(env, error))
+}
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+fn parse_format(name: &str) -> BindingResult<ImageFormat> {
+    ImageFormat::ALL
+        .iter()
+        .copied()
+        .find(|format| format.as_str() == name)
+        .ok_or_else(|| argument(format!("unknown image format \"{name}\"")))
+}
+
+fn parse_formats(names: Option<Vec<String>>) -> BindingResult<Option<Vec<ImageFormat>>> {
+    names
+        .map(|names| names.iter().map(|name| parse_format(name)).collect())
+        .transpose()
+}
+
+/// Lists the names of the values for an error message, for example
+/// `'apply' or 'ignore'`.
+fn one_of<T: Copy>(all: &[T], as_str: fn(T) -> &'static str) -> String {
+    let names: Vec<String> = all
+        .iter()
+        .map(|value| format!("'{}'", as_str(*value)))
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} or {second}"),
+        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+    }
+}
+
+fn parse_name<T: Copy>(
+    option: &str,
+    value: Option<String>,
+    all: &[T],
+    as_str: fn(T) -> &'static str,
+) -> BindingResult<Option<T>> {
+    value
+        .map(|value| {
+            all.iter()
+                .copied()
+                .find(|candidate| as_str(*candidate) == value)
+                .ok_or_else(|| {
+                    argument(format!(
+                        "{option} must be {}, not \"{value}\"",
+                        one_of(all, as_str)
+                    ))
+                })
+        })
+        .transpose()
+}
+
+fn parse_color(option: &str, value: Option<Vec<f64>>) -> BindingResult<Option<[u8; 3]>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let channel = |v: f64| (v.fract() == 0.0 && (0.0..=255.0).contains(&v)).then_some(v as u8);
+    match value.as_slice() {
+        [r, g, b] => match (channel(*r), channel(*g), channel(*b)) {
+            (Some(r), Some(g), Some(b)) => Ok(Some([r, g, b])),
+            _ => Err(argument(format!(
+                "{option} must have three integers from 0 to 255"
+            ))),
+        },
+        _ => Err(argument(format!(
+            "{option} must have three integers from 0 to 255"
+        ))),
+    }
+}
+
+fn parse_dimension(name: &str, value: f64) -> BindingResult<u32> {
+    if value.fract() != 0.0 || !(1.0..=f64::from(anyformat_image::MAX_DIMENSION)).contains(&value) {
+        return Err(BindingError::Image(ImageError::InvalidImage {
+            message: format!(
+                "{name} must be an integer from 1 to {}, not {value}",
+                anyformat_image::MAX_DIMENSION
+            ),
+        }));
+    }
+    Ok(value as u32)
+}
+
+/// Options of `readImageInfo`.
+#[napi(object, object_to_js = false)]
+pub struct ReadImageInfoOptions {
+    /// Accept only these formats.
+    pub formats: Option<Vec<String>>,
+}
+
+impl ReadImageInfoOptions {
+    fn to_core(options: Option<Self>) -> BindingResult<anyformat_image::ReadInfoOptions> {
+        let mut core = anyformat_image::ReadInfoOptions::default();
+        if let Some(options) = options {
+            core.formats = parse_formats(options.formats)?;
+        }
+        Ok(core)
+    }
+}
+
+/// Decode options for PNG files.
+#[napi(object, object_to_js = false)]
+pub struct PngDecodeOptionsInput {
+    /// true: reject a bad CRC in IHDR, PLTE, or IDAT, and ignore an ancillary
+    /// chunk with a bad CRC. false: use every chunk without a CRC check.
+    /// Default: true.
+    pub check_crc: Option<bool>,
+}
+
+/// Options of `decode`.
+#[napi(object, object_to_js = false)]
+pub struct DecodeOptions {
+    /// Accept only these formats.
+    pub formats: Option<Vec<String>>,
+    /// The maximum value of width * height.
+    pub max_pixels: Option<f64>,
+    /// 'apply' or 'ignore'.
+    pub orientation: Option<String>,
+    /// The pixel format of the output.
+    pub pixel_format: Option<String>,
+    /// Options for PNG files.
+    pub png: Option<PngDecodeOptionsInput>,
+}
+
+impl DecodeOptions {
+    fn to_core(options: Option<Self>) -> BindingResult<anyformat_image::DecodeOptions> {
+        let mut core = anyformat_image::DecodeOptions::default();
+        let Some(options) = options else {
+            return Ok(core);
+        };
+        core.formats = parse_formats(options.formats)?;
+        if let Some(max_pixels) = options.max_pixels {
+            if max_pixels.fract() != 0.0 || max_pixels < 1.0 {
+                return Err(argument(format!(
+                    "maxPixels must be a positive integer, not {max_pixels}"
+                )));
+            }
+            core.max_pixels = max_pixels as u64;
+        }
+        if let Some(orientation) = parse_name(
+            "orientation",
+            options.orientation,
+            Orientation::ALL,
+            Orientation::as_str,
+        )? {
+            core.orientation = orientation;
+        }
+        if let Some(pixel_format) = parse_name(
+            "pixelFormat",
+            options.pixel_format,
+            PixelFormat::ALL,
+            PixelFormat::as_str,
+        )? {
+            core.pixel_format = pixel_format;
+        }
+        if let Some(png) = options.png {
+            let mut png_options = PngDecodeOptions::default();
+            if let Some(check_crc) = png.check_crc {
+                png_options.check_crc = check_crc;
+            }
+            core.png = png_options;
+        }
+        Ok(core)
+    }
+}
+
+/// Options of `encode`. `format` selects the output format.
+#[napi(object, object_to_js = false)]
+pub struct EncodeOptions {
+    /// The output format.
+    pub format: String,
+    /// The background color for an output without alpha.
+    pub background: Option<Vec<f64>>,
+    /// PNG: the color type.
+    pub color_type: Option<String>,
+    /// PNG: the compression level.
+    pub compression: Option<String>,
+    /// PNG: the scanline filter.
+    pub filter: Option<String>,
+}
+
+impl EncodeOptions {
+    fn into_core(self) -> BindingResult<anyformat_image::EncodeOptions> {
+        match parse_format(&self.format)? {
+            ImageFormat::Png => {
+                let mut png = PngEncodeOptions::default();
+                png.background = parse_color("background", self.background)?;
+                if let Some(color_type) = parse_name(
+                    "colorType",
+                    self.color_type,
+                    PngEncodeColorType::ALL,
+                    PngEncodeColorType::as_str,
+                )? {
+                    png.color_type = color_type;
+                }
+                if let Some(compression) = parse_name(
+                    "compression",
+                    self.compression,
+                    PngCompression::ALL,
+                    PngCompression::as_str,
+                )? {
+                    png.compression = compression;
+                }
+                png.filter = parse_name("filter", self.filter, PngFilter::ALL, PngFilter::as_str)?;
+                Ok(anyformat_image::EncodeOptions::Png(png))
+            }
+            format => Err(BindingError::Image(ImageError::UnsupportedFormat {
+                format: Some(format),
+                operation: anyformat_image::Operation::Encode,
+            })),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Images and info
+// ---------------------------------------------------------------------------
+
+/// The pixel data of a raw image.
+type PixelData = Either<Uint8Array, Uint8ClampedArray>;
+
+/// Bytes from JavaScript. A synchronous call reads the JavaScript buffer.
+/// An asynchronous task copies the bytes first, because JavaScript can
+/// change or detach the buffer while the task runs on another thread.
+enum Bytes {
+    Js(PixelData),
+    Owned(Vec<u8>),
+}
+
+impl Bytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Js(Either::A(data)) => data,
+            Self::Js(Either::B(data)) => data,
+            Self::Owned(data) => data,
+        }
+    }
+
+    /// Copies the bytes. Call it on the JavaScript thread.
+    fn into_owned(self) -> Self {
+        match self {
+            Self::Js(_) => Self::Owned(self.as_slice().to_vec()),
+            Self::Owned(_) => self,
+        }
+    }
+}
+
+/// A raw image from JavaScript: pixels in memory, not an encoded file.
+#[napi(object, object_to_js = false)]
+pub struct RawImageInput {
+    /// The width in pixels.
+    pub width: f64,
+    /// The height in pixels.
+    pub height: f64,
+    /// The pixel format. Default: 'rgba8'.
+    pub pixel_format: Option<String>,
+    /// The pixel data.
+    #[napi(ts_type = "Uint8Array | Uint8ClampedArray")]
+    pub data: PixelData,
+}
+
+/// A validated raw image that keeps a reference to the JavaScript buffer.
+struct RawImageHandle {
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+    data: Bytes,
+}
+
+impl RawImageHandle {
+    fn new(input: RawImageInput) -> BindingResult<Self> {
+        let width = parse_dimension("width", input.width)?;
+        let height = parse_dimension("height", input.height)?;
+        let pixel_format = parse_name(
+            "pixelFormat",
+            input.pixel_format,
+            PixelFormat::ALL,
+            PixelFormat::as_str,
+        )?
+        .unwrap_or_default();
+        let handle = Self {
+            width,
+            height,
+            pixel_format,
+            data: Bytes::Js(input.data),
+        };
+        handle.image()?;
+        Ok(handle)
+    }
+
+    fn into_owned(self) -> Self {
+        Self {
+            data: self.data.into_owned(),
+            ..self
+        }
+    }
+
+    fn image(&self) -> BindingResult<anyformat_image::RawImageRef<'_>> {
+        Ok(anyformat_image::RawImageRef::new(
+            self.width,
+            self.height,
+            self.pixel_format,
+            self.data.as_slice(),
+        )?)
+    }
+}
+
+/// A raw image that a function returns.
+#[napi(object)]
+pub struct RawImage {
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+    /// The pixel format.
+    pub pixel_format: String,
+    /// The pixel data.
+    pub data: Buffer,
+}
+
+/// Copies bytes into a Buffer that JavaScript owns. A Buffer that wraps the
+/// Rust memory (an external buffer) cannot be transferred to a worker, and V8
+/// does not count its memory, so a loop of synchronous calls kept the memory
+/// until the event loop ran.
+fn js_buffer(env: &Env, data: &[u8]) -> Result<Buffer> {
+    BufferSlice::copy_from(env, data)?.into_buffer(env)
+}
+
+impl RawImage {
+    fn from_core(env: &Env, image: &anyformat_image::RawImage) -> Result<Self> {
+        Ok(Self {
+            width: image.width(),
+            height: image.height(),
+            pixel_format: image.pixel_format().as_str().to_owned(),
+            data: js_buffer(env, image.data())?,
+        })
+    }
+}
+
+/// The header and the metadata of an encoded image.
+#[napi(object, use_nullable = true)]
+pub struct ImageInfo {
+    /// The format of the file.
+    pub format: String,
+    /// The MIME type of the format.
+    pub mime_type: String,
+    /// The width that the file stores.
+    pub width: u32,
+    /// The height that the file stores.
+    pub height: u32,
+    /// The image has an alpha channel or a tRNS chunk.
+    pub has_alpha: bool,
+    /// The number of frames, pages, or sub-images.
+    pub frame_count: u32,
+    /// The EXIF orientation from 1 to 8.
+    pub orientation: u32,
+    /// The file contains an ICC profile.
+    pub has_icc_profile: bool,
+    /// PNG: the bit depth of each sample.
+    pub bit_depth: Option<u32>,
+    /// PNG: the color type.
+    pub color_type: Option<String>,
+    /// PNG: the file uses Adam7 interlacing.
+    pub interlaced: Option<bool>,
+    /// PNG: the value of the gAMA chunk, or null when there is none or its value is 0.
+    pub gamma: Option<f64>,
+}
+
+impl From<anyformat_image::ImageInfo> for ImageInfo {
+    fn from(info: anyformat_image::ImageInfo) -> Self {
+        let mut result = Self {
+            format: info.format.as_str().to_owned(),
+            mime_type: info.format.mime_type().to_owned(),
+            width: info.width,
+            height: info.height,
+            has_alpha: info.has_alpha,
+            frame_count: info.frame_count,
+            orientation: u32::from(info.orientation),
+            has_icc_profile: info.has_icc_profile,
+            bit_depth: None,
+            color_type: None,
+            interlaced: None,
+            gamma: None,
+        };
+        if let FormatDetails::Png(png) = info.details {
+            result.bit_depth = Some(u32::from(png.bit_depth));
+            result.color_type = Some(png.color_type.as_str().to_owned());
+            result.interlaced = Some(png.interlaced);
+            result.gamma = png.gamma;
+        }
+        result
+    }
+}
+
+/// A decoded image and the metadata of its file.
+#[napi(object)]
+pub struct DecodedImage {
+    /// The width in pixels, after the orientation is applied.
+    pub width: u32,
+    /// The height in pixels, after the orientation is applied.
+    pub height: u32,
+    /// The pixel format.
+    pub pixel_format: String,
+    /// The pixel data.
+    pub data: Buffer,
+    /// The metadata of the file.
+    pub info: ImageInfo,
+}
+
+impl DecodedImage {
+    fn from_core(env: &Env, decoded: anyformat_image::DecodedImage) -> Result<Self> {
+        let image = RawImage::from_core(env, &decoded.image)?;
+        Ok(Self {
+            width: image.width,
+            height: image.height,
+            pixel_format: image.pixel_format,
+            data: image.data,
+            info: decoded.info.into(),
+        })
+    }
+}
+
+/// The operations that are available for a format.
+#[napi(object)]
+pub struct FormatSupport {
+    /// The format.
+    pub format: String,
+    /// The MIME type of the format.
+    pub mime_type: String,
+    /// `readImageInfo` can read files of the format.
+    pub read_info: bool,
+    /// `decode` can decode files of the format.
+    pub decode: bool,
+    /// `encode` can encode files of the format.
+    pub encode: bool,
+}
+
+/// Returns the operations that are available for each format. The public
+/// API exposes the result as the `formatSupport` constant.
+#[napi]
+pub fn list_format_support() -> Vec<FormatSupport> {
+    ImageFormat::ALL
+        .iter()
+        .map(|&format| {
+            let support = anyformat_image::format_support(format);
+            FormatSupport {
+                format: format.as_str().to_owned(),
+                mime_type: format.mime_type().to_owned(),
+                read_info: support.read_info,
+                decode: support.decode,
+                encode: support.encode,
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Read info, decode, and encode
+// ---------------------------------------------------------------------------
+
+/// Reads the header and the metadata of an encoded image.
+#[napi]
+pub fn read_image_info_sync(
+    env: Env,
+    data: &[u8],
+    options: Option<ReadImageInfoOptions>,
+) -> Result<ImageInfo> {
+    sync_result(&env, read_image_info_impl(data, options))
+}
+
+fn read_image_info_impl(
+    data: &[u8],
+    options: Option<ReadImageInfoOptions>,
+) -> BindingResult<ImageInfo> {
+    let options = ReadImageInfoOptions::to_core(options)?;
+    Ok(anyformat_image::read_info(data, &options)?.into())
+}
+
+pub struct ReadImageInfoTask {
+    data: Vec<u8>,
+    options: anyformat_image::ReadInfoOptions,
+}
+
+impl Task for ReadImageInfoTask {
+    type Output = std::result::Result<anyformat_image::ImageInfo, ImageError>;
+    type JsValue = ImageInfo;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(anyformat_image::read_info(&self.data, &self.options))
+    }
+
+    fn resolve(&mut self, env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        output
+            .map(ImageInfo::from)
+            .map_err(|error| to_js_error(&env, error.into()))
+    }
+}
+
+/// Reads the header and the metadata of an encoded image on the thread pool.
+#[napi(ts_return_type = "Promise<ImageInfo>")]
+pub fn read_image_info(
+    env: Env,
+    data: Uint8Array,
+    options: Option<ReadImageInfoOptions>,
+) -> Result<AsyncTask<ReadImageInfoTask>> {
+    let options = sync_result(&env, ReadImageInfoOptions::to_core(options))?;
+    Ok(AsyncTask::new(ReadImageInfoTask {
+        data: data.to_vec(),
+        options,
+    }))
+}
+
+/// Decodes an encoded image.
+#[napi]
+pub fn decode_sync(env: Env, data: &[u8], options: Option<DecodeOptions>) -> Result<DecodedImage> {
+    let result = DecodeOptions::to_core(options)
+        .and_then(|options| Ok(anyformat_image::decode(data, &options)?));
+    DecodedImage::from_core(&env, sync_result(&env, result)?)
+}
+
+pub struct DecodeTask {
+    data: Vec<u8>,
+    options: anyformat_image::DecodeOptions,
+}
+
+impl Task for DecodeTask {
+    type Output = std::result::Result<anyformat_image::DecodedImage, ImageError>;
+    type JsValue = DecodedImage;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(anyformat_image::decode(&self.data, &self.options))
+    }
+
+    fn resolve(&mut self, env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        let decoded = output.map_err(|error| to_js_error(&env, error.into()))?;
+        DecodedImage::from_core(&env, decoded)
+    }
+}
+
+/// Decodes an encoded image on the thread pool.
+#[napi(ts_return_type = "Promise<DecodedImage>")]
+pub fn decode(
+    env: Env,
+    data: Uint8Array,
+    options: Option<DecodeOptions>,
+) -> Result<AsyncTask<DecodeTask>> {
+    let options = sync_result(&env, DecodeOptions::to_core(options))?;
+    Ok(AsyncTask::new(DecodeTask {
+        data: data.to_vec(),
+        options,
+    }))
+}
+
+/// Encodes a raw image in the format that `options.format` selects.
+#[napi]
+pub fn encode_sync(env: Env, image: RawImageInput, options: EncodeOptions) -> Result<Buffer> {
+    let result = (|| {
+        let image = RawImageHandle::new(image)?;
+        let options = options.into_core()?;
+        Ok(anyformat_image::encode(image.image()?, &options)?)
+    })();
+    js_buffer(&env, &sync_result(&env, result)?)
+}
+
+pub struct EncodeTask {
+    image: RawImageHandle,
+    options: anyformat_image::EncodeOptions,
+}
+
+impl Task for EncodeTask {
+    type Output = std::result::Result<Vec<u8>, BindingError>;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(self
+            .image
+            .image()
+            .and_then(|image| Ok(anyformat_image::encode(image, &self.options)?)))
+    }
+
+    fn resolve(&mut self, env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        let encoded = output.map_err(|error| to_js_error(&env, error))?;
+        js_buffer(&env, &encoded)
+    }
+}
+
+/// Encodes a raw image on the thread pool.
+#[napi(ts_return_type = "Promise<Buffer>")]
+pub fn encode(
+    env: Env,
+    image: RawImageInput,
+    options: EncodeOptions,
+) -> Result<AsyncTask<EncodeTask>> {
+    let result = (|| {
+        Ok(EncodeTask {
+            image: RawImageHandle::new(image)?.into_owned(),
+            options: options.into_core()?,
+        })
+    })();
+    Ok(AsyncTask::new(sync_result(&env, result)?))
+}
+
+// ---------------------------------------------------------------------------
+// Compare
+// ---------------------------------------------------------------------------
+
+/// Options of `compareImages`.
+#[napi(object, object_to_js = false)]
+pub struct CompareOptions {
+    /// 'pixelmatch8', 'pixelmatch7', or 'pixelmatch6'.
+    pub algorithm: Option<String>,
+    /// From 0 to 1.
+    pub threshold: Option<f64>,
+    /// Count anti-aliased pixels as differences.
+    #[napi(js_name = "includeAA")]
+    pub include_aa: Option<bool>,
+    /// The opacity of unchanged pixels in the diff image.
+    pub alpha: Option<f64>,
+    /// The color of anti-aliased pixels.
+    pub aa_color: Option<Vec<f64>>,
+    /// The color of different pixels.
+    pub diff_color: Option<Vec<f64>>,
+    /// The color of different pixels that are darker in the second image.
+    #[napi(ts_type = "Array<number> | null")]
+    pub diff_color_alt: Option<Vec<f64>>,
+    /// Draw the diff on a transparent background.
+    pub diff_mask: Option<bool>,
+    /// Blend semi-transparent pixels with a checkerboard.
+    pub checkerboard: Option<bool>,
+    /// Also calculate the largest diff count in any N x N window.
+    #[napi(ts_type = "number | null")]
+    pub window_size: Option<f64>,
+    /// One byte for each pixel. The comparison skips pixels with a non-zero value.
+    #[napi(ts_type = "Uint8Array | Uint8ClampedArray | null")]
+    pub ignore_mask: Option<PixelData>,
+    /// The decode options for inputs that are encoded files.
+    pub decode: Option<DecodeOptions>,
+    /// 'raw' or encode options.
+    #[napi(ts_type = "'raw' | EncodeOptions | null")]
+    pub diff: Option<Either<String, EncodeOptions>>,
+}
+
+/// The compare options without the borrowed ignore mask.
+struct ParsedCompareOptions {
+    compare: anyformat_image::compare::CompareOptions<'static>,
+    ignore_mask: Option<Bytes>,
+    decode: anyformat_image::DecodeOptions,
+    diff: DiffOutput,
+}
+
+impl ParsedCompareOptions {
+    fn new(options: Option<CompareOptions>) -> BindingResult<Self> {
+        let mut compare = anyformat_image::compare::CompareOptions::default();
+        let Some(options) = options else {
+            return Ok(Self {
+                compare,
+                ignore_mask: None,
+                decode: anyformat_image::DecodeOptions::default(),
+                diff: DiffOutput::None,
+            });
+        };
+        if let Some(algorithm) = parse_name(
+            "algorithm",
+            options.algorithm,
+            Algorithm::ALL,
+            Algorithm::as_str,
+        )? {
+            compare.algorithm = algorithm;
+        }
+        if let Some(threshold) = options.threshold {
+            compare.threshold = threshold;
+        }
+        if let Some(include_aa) = options.include_aa {
+            compare.include_aa = include_aa;
+        }
+        if let Some(alpha) = options.alpha {
+            compare.alpha = alpha;
+        }
+        if let Some(color) = parse_color("aaColor", options.aa_color)? {
+            compare.aa_color = color;
+        }
+        if let Some(color) = parse_color("diffColor", options.diff_color)? {
+            compare.diff_color = color;
+        }
+        compare.diff_color_alt = parse_color("diffColorAlt", options.diff_color_alt)?;
+        if let Some(diff_mask) = options.diff_mask {
+            compare.diff_mask = diff_mask;
+        }
+        if let Some(checkerboard) = options.checkerboard {
+            compare.checkerboard = checkerboard;
+        }
+        // pixelmatch treats a non-finite windowSize as no window, and uses
+        // max(floor(windowSize), 1) otherwise.
+        compare.window_size = options
+            .window_size
+            .filter(|size| size.is_finite())
+            .map(|size| size.floor().clamp(1.0, f64::from(u32::MAX)) as u32);
+        let diff = match options.diff {
+            None => DiffOutput::None,
+            Some(Either::A(name)) if name == "raw" => DiffOutput::Raw,
+            Some(Either::A(name)) => {
+                return Err(argument(format!(
+                    "diff must be 'raw', encode options, or null, not \"{name}\""
+                )));
+            }
+            Some(Either::B(options)) => DiffOutput::Encoded(options.into_core()?),
+        };
+        Ok(Self {
+            compare,
+            ignore_mask: options.ignore_mask.map(Bytes::Js),
+            decode: DecodeOptions::to_core(options.decode)?,
+            diff,
+        })
+    }
+
+    fn core(&self) -> CompareImagesOptions<'_> {
+        let mut compare = self.compare.clone();
+        compare.ignore_mask = self.ignore_mask.as_ref().map(Bytes::as_slice);
+        let mut options = CompareImagesOptions::default();
+        options.compare = compare;
+        options.decode = self.decode.clone();
+        options.diff = self.diff.clone();
+        options
+    }
+}
+
+/// An input of `compareImages`: an encoded file or a raw image.
+type ImageInput = Either<Uint8Array, RawImageInput>;
+
+enum InputHandle {
+    Encoded(Bytes),
+    Raw(RawImageHandle),
+}
+
+impl InputHandle {
+    fn new(input: ImageInput) -> BindingResult<Self> {
+        Ok(match input {
+            Either::A(data) => Self::Encoded(Bytes::Js(Either::A(data))),
+            Either::B(image) => Self::Raw(RawImageHandle::new(image)?),
+        })
+    }
+
+    fn into_owned(self) -> Self {
+        match self {
+            Self::Encoded(data) => Self::Encoded(data.into_owned()),
+            Self::Raw(image) => Self::Raw(image.into_owned()),
+        }
+    }
+
+    fn core(&self) -> BindingResult<CoreImageInput<'_>> {
+        Ok(match self {
+            Self::Encoded(data) => CoreImageInput::Encoded(data.as_slice()),
+            Self::Raw(image) => CoreImageInput::Raw(image.image()?),
+        })
+    }
+}
+
+/// A rectangle in pixels.
+#[napi(object)]
+pub struct Rect {
+    /// The left edge.
+    pub x: u32,
+    /// The top edge.
+    pub y: u32,
+    /// The width.
+    pub width: u32,
+    /// The height.
+    pub height: u32,
+}
+
+/// The result of `compareImages`.
+#[napi(object, use_nullable = true)]
+pub struct CompareResult {
+    /// The width of the images.
+    pub width: u32,
+    /// The height of the images.
+    pub height: u32,
+    /// The number of different pixels.
+    pub diff_pixels: f64,
+    /// The number of different pixels that the comparison ignored as anti-aliasing.
+    pub antialiased_pixels: f64,
+    /// The largest number of different pixels in any window.
+    pub window_diff_pixels: Option<f64>,
+    /// The smallest rectangle that contains all different pixels.
+    pub diff_bounds: Option<Rect>,
+    /// The diff image when `diff` is 'raw'.
+    pub diff_image: Option<RawImage>,
+    /// The encoded diff image when `diff` is encode options.
+    pub diff_encoded: Option<Buffer>,
+}
+
+impl CompareResult {
+    fn from_core(env: &Env, output: anyformat_image::compare::CompareImagesResult) -> Result<Self> {
+        let result = output.result;
+        Ok(Self {
+            width: result.width,
+            height: result.height,
+            diff_pixels: result.diff_pixels as f64,
+            antialiased_pixels: result.antialiased_pixels as f64,
+            window_diff_pixels: result.window_diff_pixels.map(|count| count as f64),
+            diff_bounds: result.diff_bounds.map(|rect| Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            }),
+            diff_image: output
+                .diff_image
+                .map(|image| RawImage::from_core(env, &image))
+                .transpose()?,
+            diff_encoded: output
+                .diff_encoded
+                .map(|data| js_buffer(env, &data))
+                .transpose()?,
+        })
+    }
+}
+
+struct CompareJob {
+    a: InputHandle,
+    b: InputHandle,
+    options: ParsedCompareOptions,
+}
+
+impl CompareJob {
+    fn new(a: ImageInput, b: ImageInput, options: Option<CompareOptions>) -> BindingResult<Self> {
+        // An error in a raw image names its input, as a decode error does.
+        let in_input = |input| {
+            move |error: BindingError| match error {
+                BindingError::Image(error) => BindingError::Image(ImageError::Input {
+                    input,
+                    error: Box::new(error),
+                }),
+                BindingError::Argument(message) => {
+                    BindingError::Argument(format!("input {}: {message}", input.as_str()))
+                }
+            }
+        };
+        Ok(Self {
+            a: InputHandle::new(a).map_err(in_input(CompareInput::A))?,
+            b: InputHandle::new(b).map_err(in_input(CompareInput::B))?,
+            options: ParsedCompareOptions::new(options)?,
+        })
+    }
+
+    /// Copies the JavaScript buffers for an asynchronous task.
+    fn into_owned(self) -> Self {
+        Self {
+            a: self.a.into_owned(),
+            b: self.b.into_owned(),
+            options: ParsedCompareOptions {
+                ignore_mask: self.options.ignore_mask.map(Bytes::into_owned),
+                ..self.options
+            },
+        }
+    }
+
+    fn run(&self) -> BindingResult<anyformat_image::compare::CompareImagesResult> {
+        Ok(anyformat_image::compare::compare_images(
+            self.a.core()?,
+            self.b.core()?,
+            &self.options.core(),
+        )?)
+    }
+}
+
+/// Compares two images that are raw images or encoded files.
+#[napi(
+    ts_args_type = "a: Uint8Array | RawImageInput, b: Uint8Array | RawImageInput, options?: CompareOptions | undefined | null"
+)]
+pub fn compare_images_sync(
+    env: Env,
+    a: ImageInput,
+    b: ImageInput,
+    options: Option<CompareOptions>,
+) -> Result<CompareResult> {
+    let result = CompareJob::new(a, b, options).and_then(|job| job.run());
+    CompareResult::from_core(&env, sync_result(&env, result)?)
+}
+
+pub struct CompareTask {
+    job: CompareJob,
+}
+
+impl Task for CompareTask {
+    type Output = std::result::Result<anyformat_image::compare::CompareImagesResult, BindingError>;
+    type JsValue = CompareResult;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        Ok(self.job.run())
+    }
+
+    fn resolve(&mut self, env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        let output = output.map_err(|error| to_js_error(&env, error))?;
+        CompareResult::from_core(&env, output)
+    }
+}
+
+/// Compares two images on the thread pool.
+#[napi(
+    ts_args_type = "a: Uint8Array | RawImageInput, b: Uint8Array | RawImageInput, options?: CompareOptions | undefined | null",
+    ts_return_type = "Promise<CompareResult>"
+)]
+pub fn compare_images(
+    env: Env,
+    a: ImageInput,
+    b: ImageInput,
+    options: Option<CompareOptions>,
+) -> Result<AsyncTask<CompareTask>> {
+    let job = sync_result(&env, CompareJob::new(a, b, options))?.into_owned();
+    Ok(AsyncTask::new(CompareTask { job }))
 }

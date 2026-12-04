@@ -1,4 +1,338 @@
 // The public type definitions of @swc/anyformat-image. See index.js.
 
-export { detect, supportedFormats } from './binding.js'
-export type { DetectedFormat } from './binding.js'
+/// <reference types="node" />
+
+// Only the declarations with `export` are part of the API.
+export {}
+
+/**
+ * A Buffer that this package returns. It is backed by an ArrayBuffer, never a
+ * SharedArrayBuffer, so web APIs such as Blob accept it. With older
+ * @types/node versions, this is Buffer.
+ */
+type OwnedBuffer = ReturnType<typeof Buffer.alloc>
+
+/** The identifier of an image format, as `detect` returns it. */
+export type ImageFormat =
+  | 'png'
+  | 'jpeg'
+  | 'gif'
+  | 'webp'
+  | 'avif'
+  | 'heic'
+  | 'jxl'
+  | 'tiff'
+  | 'bmp'
+  | 'ico'
+  | 'qoi'
+
+/** The `code` of an error of this package. */
+export type ImageErrorCode =
+  | 'ERR_UNSUPPORTED_FORMAT'
+  | 'ERR_IMAGE_DECODE'
+  | 'ERR_IMAGE_ENCODE'
+  | 'ERR_IMAGE_LIMIT'
+  | 'ERR_INVALID_IMAGE'
+  | 'ERR_IMAGE_SIZE_MISMATCH'
+  | 'ERR_INVALID_ARG_VALUE'
+  | 'ERR_INVALID_ARG_TYPE'
+
+/**
+ * An error of this package. The functions do not export a class: check
+ * `code` to find the kind of error.
+ */
+export interface ImageError extends Error {
+  code: ImageErrorCode
+  /** The format that the error is about, when it is known. */
+  format?: ImageFormat
+  /** The input of `compareImages` that caused the error. */
+  input?: 'a' | 'b'
+  /** ERR_IMAGE_SIZE_MISMATCH: the size of `a`. */
+  expected?: { width: number; height: number }
+  /** ERR_IMAGE_SIZE_MISMATCH: the size of `b`. */
+  actual?: { width: number; height: number }
+}
+
+/** A format identified by `detect`. */
+export interface DetectedFormat {
+  /** The stable lowercase identifier of the format, for example `"png"`. */
+  format: ImageFormat
+  /** The most common MIME type of the format. */
+  mimeType: string
+}
+
+/**
+ * Identifies the image format of `data` from its leading bytes.
+ *
+ * Returns `null` when the format is not recognized.
+ */
+export declare function detect(data: Uint8Array): DetectedFormat | null
+
+/** Returns the identifiers of every format that `detect` can return. */
+export declare function supportedFormats(): ImageFormat[]
+
+/** The operations that are available for a format. */
+export interface FormatSupport {
+  readonly format: ImageFormat
+  readonly mimeType: string
+  /** `readImageInfo` can read files of the format. */
+  readonly readInfo: boolean
+  /** `decode` can decode files of the format. */
+  readonly decode: boolean
+  /** `encode` can encode files of the format. */
+  readonly encode: boolean
+}
+
+/** The operations that are available for each format that `detect` identifies. */
+export declare const formatSupport: readonly FormatSupport[]
+
+/**
+ * The layout of the pixels. `'rgba8'` is 8-bit RGBA, non-premultiplied,
+ * row-major, with no padding between rows.
+ */
+export type PixelFormat = 'rgba8'
+
+/**
+ * A decoded image: pixels in memory, not an encoded file. A pngjs `PNG`
+ * object and an `ImageData` object match this interface.
+ */
+export interface RawImage<D extends Uint8Array | Uint8ClampedArray = Uint8Array | Uint8ClampedArray> {
+  /** An integer from 1 to 2^31 - 1. */
+  width: number
+  /** An integer from 1 to 2^31 - 1. */
+  height: number
+  /** Default: 'rgba8'. */
+  pixelFormat?: PixelFormat | undefined
+  /** `width * height * 4` bytes for 'rgba8'. */
+  data: D
+}
+
+/** A raw image that a function of this package returns. */
+export interface RawImageBuffer extends RawImage<OwnedBuffer> {
+  pixelFormat: PixelFormat
+}
+
+interface ImageInfoBase {
+  format: ImageFormat
+  mimeType: string
+  /** The width that the file stores, before the orientation is applied. */
+  width: number
+  /** The height that the file stores, before the orientation is applied. */
+  height: number
+  /** True when the image has an alpha channel or a tRNS chunk. */
+  hasAlpha: boolean
+  /** The number of frames, pages, or sub-images. 1 for a still image. */
+  frameCount: number
+  /** The EXIF orientation from 1 to 8. 1 when the file has no orientation. */
+  orientation: number
+  /** True when the file contains an ICC profile. */
+  hasIccProfile: boolean
+}
+
+export type PngColorType = 'gray' | 'gray-alpha' | 'rgb' | 'rgba' | 'indexed'
+
+/** The info of a PNG file. */
+export interface PngInfo extends ImageInfoBase {
+  format: 'png'
+  /** The bit depth of each sample: 1, 2, 4, 8, or 16. */
+  bitDepth: number
+  colorType: PngColorType
+  interlaced: boolean
+  /** The value of the gAMA chunk, or null when there is none or its value is 0. */
+  gamma: number | null
+}
+
+/** The info of a format that has no format-specific fields yet. */
+export interface OtherImageInfo extends ImageInfoBase {
+  format: Exclude<ImageFormat, 'png'>
+}
+
+/** The header and the metadata of an encoded image. `format` selects the type. */
+export type ImageInfo = PngInfo | OtherImageInfo
+
+export interface ReadImageInfoOptions {
+  /** Accept only these formats. Default: every format that readImageInfo can read. */
+  formats?: readonly ImageFormat[] | null | undefined
+}
+
+/**
+ * Parses the header and the metadata of an encoded image. Does not decompress
+ * the pixel data.
+ */
+export declare function readImageInfo(data: Uint8Array, options?: ReadImageInfoOptions | null): Promise<ImageInfo>
+/** The synchronous form of `readImageInfo`. */
+export declare function readImageInfoSync(data: Uint8Array, options?: ReadImageInfoOptions | null): ImageInfo
+
+export interface DecodeOptions {
+  /**
+   * Accept only these formats. A file of another format fails with
+   * ERR_UNSUPPORTED_FORMAT. Default: every format that has a decoder.
+   */
+  formats?: readonly ImageFormat[] | null | undefined
+  /**
+   * The maximum value of width * height. A larger image fails with
+   * ERR_IMAGE_LIMIT. Default: 268435456 (16384 * 16384).
+   */
+  maxPixels?: number | null | undefined
+  /**
+   * 'apply' rotates and flips the pixels as the EXIF orientation tells, as
+   * browsers do. 'ignore' returns the pixels as the file stores them.
+   * Default: 'apply'.
+   */
+  orientation?: 'apply' | 'ignore' | null | undefined
+  /** Default: 'rgba8'. */
+  pixelFormat?: PixelFormat | null | undefined
+  /** Options for PNG files. */
+  png?: {
+    /**
+     * true: reject a bad CRC in IHDR, PLTE, or IDAT, and ignore an ancillary
+     * chunk with a bad CRC. false: use every chunk without a CRC check.
+     * Default: true.
+     */
+    checkCrc?: boolean | null | undefined
+  } | null | undefined
+}
+
+export interface DecodedImage extends RawImageBuffer {
+  /** The metadata of the file. */
+  info: ImageInfo
+}
+
+/** Decodes an encoded image. Detects the format with `detect`. */
+export declare function decode(data: Uint8Array, options?: DecodeOptions | null): Promise<DecodedImage>
+/** The synchronous form of `decode`. */
+export declare function decodeSync(data: Uint8Array, options?: DecodeOptions | null): DecodedImage
+
+interface EncodeOptionsBase {
+  /**
+   * The background color for an output without alpha. The encoder blends each
+   * pixel with this color. Default: [255, 255, 255].
+   */
+  background?: readonly [number, number, number] | null | undefined
+}
+
+export interface PngEncodeOptions extends EncodeOptionsBase {
+  format: 'png'
+  /**
+   * Default: 'rgba'. 'auto' reduces the color type and keeps every pixel
+   * unchanged; the file is not always smaller. 'rgb', 'gray', and
+   * 'gray-alpha' can lose data.
+   */
+  colorType?: 'rgba' | 'rgb' | 'gray' | 'gray-alpha' | 'auto' | null | undefined
+  /** Default: 'balanced'. */
+  compression?: 'none' | 'fastest' | 'fast' | 'balanced' | 'high' | null | undefined
+  /** The scanline filter. Default: the filter that suits the compression level. */
+  filter?: 'adaptive' | 'none' | 'sub' | 'up' | 'average' | 'paeth' | null | undefined
+}
+
+/** Encode options. `format` selects the output format. */
+export type EncodeOptions = PngEncodeOptions
+
+/** Encodes a raw image in the format that `options.format` selects. */
+export declare function encode(image: RawImage, options: EncodeOptions): Promise<OwnedBuffer>
+/** The synchronous form of `encode`. */
+export declare function encodeSync(image: RawImage, options: EncodeOptions): OwnedBuffer
+
+/** A raw image or an encoded file. */
+export type ImageInput = RawImage | Uint8Array
+
+export interface CompareOptions {
+  /** The pixelmatch version whose results to reproduce. Default: 'pixelmatch8'. */
+  algorithm?: 'pixelmatch8' | 'pixelmatch7' | 'pixelmatch6' | null | undefined
+  /** From 0 to 1. Default: 0.1. */
+  threshold?: number | null | undefined
+  /** Count anti-aliased pixels as differences. Default: false. */
+  includeAA?: boolean | null | undefined
+  /** The opacity of unchanged pixels in the diff image, from 0 to 1. Default: 0.1. */
+  alpha?: number | null | undefined
+  /** Default: [255, 255, 0]. */
+  aaColor?: readonly [number, number, number] | null | undefined
+  /** Default: [255, 0, 0]. */
+  diffColor?: readonly [number, number, number] | null | undefined
+  /** The color of pixels that are darker in the second image. Default: diffColor. */
+  diffColorAlt?: readonly [number, number, number] | null | undefined
+  /** Draw the diff on a transparent background. Default: false. */
+  diffMask?: boolean | null | undefined
+  /** Ignored by 'pixelmatch6'. Default: true. */
+  checkerboard?: boolean | null | undefined
+  /** Also calculate the largest diff count in any N x N window. Default: null. */
+  windowSize?: number | null | undefined
+  /** One byte for each pixel. The comparison skips pixels with a non-zero value. */
+  ignoreMask?: Uint8Array | Uint8ClampedArray | null | undefined
+  /** The decode options for inputs that are encoded files. */
+  decode?: DecodeOptions | null | undefined
+  /**
+   * The diff output. 'raw' returns the diff image in `diffImage`. Encode
+   * options return an encoded file in `diffEncoded`. Default: null.
+   */
+  diff?: 'raw' | EncodeOptions | null | undefined
+}
+
+export interface Rect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface CompareResult {
+  width: number
+  height: number
+  /** The number of different pixels. The return value of pixelmatch without windowSize. */
+  diffPixels: number
+  /** The number of different pixels that the comparison ignored as anti-aliasing. */
+  antialiasedPixels: number
+  /**
+   * The largest number of different pixels in any windowSize x windowSize
+   * window. The return value of pixelmatch with windowSize. null when
+   * windowSize is not set.
+   */
+  windowDiffPixels: number | null
+  /** The smallest rectangle that contains all different pixels, or null. */
+  diffBounds: Rect | null
+  /** The diff image when `diff` is 'raw'. Otherwise null. */
+  diffImage: RawImageBuffer | null
+  /** The encoded diff image when `diff` is encode options. Otherwise null. */
+  diffEncoded: OwnedBuffer | null
+}
+
+/** The result of a comparison with `diff: 'raw'`. */
+export interface CompareResultWithImage extends CompareResult {
+  diffImage: RawImageBuffer
+  diffEncoded: null
+}
+
+/** The result of a comparison with encode options in `diff`. */
+export interface CompareResultWithEncoded extends CompareResult {
+  diffImage: null
+  diffEncoded: OwnedBuffer
+}
+
+/**
+ * Compares two images pixel by pixel with the algorithm of pixelmatch. Each
+ * input is a raw image or an encoded file. The function copies the input
+ * buffers before it starts, so the caller can change them after the call.
+ */
+export declare function compareImages(
+  a: ImageInput,
+  b: ImageInput,
+  options: CompareOptions & { diff: 'raw' },
+): Promise<CompareResultWithImage>
+export declare function compareImages(
+  a: ImageInput,
+  b: ImageInput,
+  options: CompareOptions & { diff: EncodeOptions },
+): Promise<CompareResultWithEncoded>
+export declare function compareImages(a: ImageInput, b: ImageInput, options?: CompareOptions | null): Promise<CompareResult>
+/** The synchronous form of `compareImages`. */
+export declare function compareImagesSync(
+  a: ImageInput,
+  b: ImageInput,
+  options: CompareOptions & { diff: 'raw' },
+): CompareResultWithImage
+export declare function compareImagesSync(
+  a: ImageInput,
+  b: ImageInput,
+  options: CompareOptions & { diff: EncodeOptions },
+): CompareResultWithEncoded
+export declare function compareImagesSync(a: ImageInput, b: ImageInput, options?: CompareOptions | null): CompareResult
