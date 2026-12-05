@@ -19,13 +19,13 @@ and has no runtime dependencies. Where no native module can load, the Node.js
 packages can use a [WebAssembly build](./webassembly).
 
 To identify a file that can be of any family, for example a file that a user
-uploads, install [`@swc/anyformat`](../api/anyformat) (`anyformat` on PyPI).
+uploads, install [`@swc/anyformat`](../api/anyformat) (`anyformat-core` on PyPI).
 Its `detect` function tries the detection of every family and returns the
 family, the format, the MIME type, and the usual file extensions.
 
-| Package                        | npm package      | PyPI package |
-| ------------------------------ | ---------------- | ------------ |
-| [Any format](../api/anyformat) | `@swc/anyformat` | `anyformat`  |
+| Package                        | npm package      | PyPI package     |
+| ------------------------------ | ---------------- | ---------------- |
+| [Any format](../api/anyformat) | `@swc/anyformat` | `anyformat-core` |
 
 ## What a package does today
 
@@ -53,5 +53,5 @@ and options. Each language uses its own naming style:
 
 ## Status
 
-The packages are at version 0.1.3. The API can change before version 1.0. The
+The packages are at version 0.2.0. The API can change before version 1.0. The
 Rust crates are not published to crates.io yet.
