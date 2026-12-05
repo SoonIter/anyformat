@@ -7,8 +7,11 @@ Instructions for the crates in `crates/`. Also read the
 
 - `anyformat` holds all format detection. Each family has a public module,
   for example `anyformat::image`, with its format enum and its `detect`
-  function. The PDF module also has `detect_version`. The crate-level
-  `detect` tries every family. Private modules hold the shared helpers: the
+  function. The PDF module also has `detect_version`. Each family module
+  also has `detect_prefix_len` and the file and source variants of its
+  functions, for example `detect_file`. The crate-level `detect` tries every
+  family. The public module `source` holds the random-access inputs
+  (`ByteSource`). Private modules hold the shared helpers: the
   `define_formats!` macro (`macros`), ISO BMFF (`isobmff`), RIFF (`riff`), and
   the checked byte readers in `lib.rs`.
 - `anyformat_<family>` holds the processing code of one family, for example
@@ -70,7 +73,8 @@ the usual file extensions without a dot. Put the most common extension first.
 2. Add the detection logic to `detect`. The checks run in order, so put a
    specific signature before a general signature that can also match it. If
    the new format needs more leading bytes than the doc comment of `detect`
-   states, update that doc comment.
+   states, update that doc comment and `detect_prefix_len`. The file and
+   stream functions read only the bytes that `detect_prefix_len` asks for.
 3. Add a positive case to `detect_cases` of the family module. Add a
    negative case to `rejects_unknown_data` when other data can have the same
    signature.

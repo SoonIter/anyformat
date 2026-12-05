@@ -1,10 +1,20 @@
 //! Detection of PDF files and of the version in their header.
 
 use std::fmt;
+use std::io;
+use std::path::Path;
+
+use crate::source::{ByteSource, FileSource, read_prefix};
 
 /// The PDF specification lets a header start anywhere in the first 1024 bytes.
 const HEADER_SEARCH_LIMIT: usize = 1024;
 const HEADER_MAGIC: &[u8] = b"%PDF-";
+/// The length of a header with its version, for example `%PDF-1.7`.
+const HEADER_LEN: usize = HEADER_MAGIC.len() + 3;
+
+/// The number of leading bytes that [`detect`] and [`detect_version`] read:
+/// 1031 bytes. A header that starts at byte 1023 ends at byte 1030.
+pub const HEADER_PREFIX_LEN: usize = HEADER_SEARCH_LIMIT - 1 + HEADER_LEN;
 
 /// The version in a PDF file header, for example `1.7` or `2.0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,6 +39,40 @@ crate::macros::define_formats! {
     }
 }
 
+/// The number of leading bytes that [`detect`] needs to give its final result
+/// for this input. The value is always [`HEADER_PREFIX_LEN`] (1031 bytes).
+/// The other families have a function with the same name whose value can
+/// grow when more bytes are available.
+pub fn detect_prefix_len(_data: &[u8]) -> usize {
+    HEADER_PREFIX_LEN
+}
+
+/// Identifies a PDF file from the leading bytes of `source`. Reads only the
+/// first [`HEADER_PREFIX_LEN`] bytes.
+pub fn detect_source<S: ByteSource + ?Sized>(source: &mut S) -> io::Result<Option<PdfFormat>> {
+    Ok(detect_version_source(source)?.map(|_| PdfFormat::Pdf))
+}
+
+/// Identifies a PDF file from the leading bytes of the file at `path`. Reads
+/// only the first [`HEADER_PREFIX_LEN`] bytes.
+pub fn detect_file(path: impl AsRef<Path>) -> io::Result<Option<PdfFormat>> {
+    detect_source(&mut FileSource::open(path)?)
+}
+
+/// Reads the version from the `%PDF-M.m` header of `source`. Reads only the
+/// first [`HEADER_PREFIX_LEN`] bytes.
+pub fn detect_version_source<S: ByteSource + ?Sized>(
+    source: &mut S,
+) -> io::Result<Option<PdfVersion>> {
+    Ok(detect_version(&read_prefix(source, detect_prefix_len)?))
+}
+
+/// Reads the version from the `%PDF-M.m` header of the file at `path`. Reads
+/// only the first [`HEADER_PREFIX_LEN`] bytes.
+pub fn detect_version_file(path: impl AsRef<Path>) -> io::Result<Option<PdfVersion>> {
+    detect_version_source(&mut FileSource::open(path)?)
+}
+
 /// Identifies a PDF file from its leading bytes.
 ///
 /// Returns `None` when the first 1024 bytes of `data` do not contain a PDF
@@ -42,9 +86,9 @@ pub fn detect(data: &[u8]) -> Option<PdfFormat> {
 /// Returns `None` when the first 1024 bytes of `data` do not contain a PDF
 /// header.
 pub fn detect_version(data: &[u8]) -> Option<PdfVersion> {
-    let window = &data[..data.len().min(HEADER_SEARCH_LIMIT + HEADER_MAGIC.len() + 3)];
+    let window = &data[..data.len().min(HEADER_PREFIX_LEN)];
     window
-        .windows(HEADER_MAGIC.len() + 3)
+        .windows(HEADER_LEN)
         .take(HEADER_SEARCH_LIMIT)
         .find_map(|candidate| match candidate {
             [
@@ -84,6 +128,7 @@ pub(crate) fn detect_cases() -> Vec<(Vec<u8>, PdfVersion)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::CountingSource;
 
     #[test]
     fn reads_version() {
@@ -92,6 +137,24 @@ mod tests {
             assert_eq!(detect(&data), Some(PdfFormat::Pdf));
         }
         assert_eq!(PdfVersion { major: 1, minor: 7 }.to_string(), "1.7");
+    }
+
+    #[test]
+    fn reads_only_the_header_prefix() {
+        let mut data = Vec::from([b' '; HEADER_SEARCH_LIMIT - 1]);
+        data.extend_from_slice(b"%PDF-1.4\n");
+        data.resize(100_000, b' ');
+        let mut source = CountingSource::new(data.as_slice());
+        assert_eq!(
+            detect_version_source(&mut source).unwrap(),
+            Some(PdfVersion { major: 1, minor: 4 })
+        );
+        assert_eq!(source.bytes_read(), HEADER_PREFIX_LEN as u64);
+        assert_eq!(HEADER_PREFIX_LEN, 1031);
+        assert_eq!(
+            detect_source(&mut data.as_slice()).unwrap(),
+            Some(PdfFormat::Pdf)
+        );
     }
 
     #[test]

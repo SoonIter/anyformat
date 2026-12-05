@@ -19,6 +19,7 @@ pub mod font;
 pub mod image;
 pub mod office;
 pub mod pdf;
+pub mod source;
 pub mod video;
 
 use std::error::Error;

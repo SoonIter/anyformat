@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::io::{self, Cursor};
 
 use ::png::{BitDepth, ColorType, Transformations};
+use anyformat::source::{ByteSource, MAX_PREFIX_LEN, read_to};
 
 use self::filter::{FilterMode, RowFilter, filter_image};
 
@@ -405,6 +406,41 @@ fn check_palette(info: &::png::Info<'_>) -> Result<(), ImageError> {
         });
     }
     Ok(())
+}
+
+/// Extends `data`, the leading bytes of `source`, to the end of the header of
+/// the first `IDAT` or `IEND` chunk, or to the end of the input. These are the
+/// bytes that [`read_info`] parses.
+///
+/// `data` does not grow past [`MAX_PREFIX_LEN`] (16 MiB). The length of a
+/// chunk comes from the input, so the limit stops a large or bad length from
+/// filling the memory. When the next chunk header is after the limit, `data`
+/// ends before that header, and [`read_info`] gives a decode error.
+pub(crate) fn read_to_image_data<S: ByteSource + ?Sized>(
+    source: &mut S,
+    data: &mut Vec<u8>,
+) -> io::Result<()> {
+    // The chunks start after the 8-byte signature.
+    let mut offset = 8usize;
+    loop {
+        // The length and the type of the chunk.
+        let header_end = offset.saturating_add(8);
+        if header_end > MAX_PREFIX_LEN || !read_to(source, data, header_end)? {
+            return Ok(());
+        }
+        let header = &data[offset..offset + 8];
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let chunk_type = &header[4..];
+        // The decoder stops at an invalid chunk type, so the bytes after it
+        // are not needed.
+        if matches!(chunk_type, b"IDAT" | b"IEND")
+            || !chunk_type.iter().all(u8::is_ascii_alphabetic)
+        {
+            return Ok(());
+        }
+        // The data and the CRC of the chunk.
+        offset = offset.saturating_add(length).saturating_add(12);
+    }
 }
 
 /// Parses the chunks before the first `IDAT` chunk.

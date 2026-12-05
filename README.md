@@ -54,10 +54,10 @@ bindings/
 ### Node.js
 
 ```js
-import { readFile } from 'node:fs/promises'
-import { detect } from '@swc/anyformat-image'
+import { detectFile } from '@swc/anyformat-image'
 
-detect(await readFile('photo.avif'))
+// Reads only the leading bytes of the file.
+await detectFile('photo.avif')
 // => { format: 'avif', mimeType: 'image/avif' }
 ```
 
@@ -93,7 +93,8 @@ from pathlib import Path
 import anyformat
 import anyformat_image
 
-anyformat_image.detect(Path("photo.avif").read_bytes())
+# Reads only the leading bytes of the file.
+anyformat_image.detect_file("photo.avif")
 # => DetectedFormat(format='avif', mime_type='image/avif')
 
 anyformat.detect(Path("upload.bin").read_bytes())
