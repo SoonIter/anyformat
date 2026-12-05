@@ -252,7 +252,7 @@ function wrap(fn, isAsync, prepare, optionsIndex = -1, schema = null, required =
 
 const checkData = (args) => checkFile('data', args[0])
 const checkPath = (args) => {
-  args[0] = toPath(args[0])
+  args[0] = toPath(args[0], binding)
 }
 const checkImage = (args) => {
   args[0] = normalizeRawImage('image', args[0])

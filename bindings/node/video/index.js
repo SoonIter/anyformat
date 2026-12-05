@@ -15,8 +15,8 @@ module.exports.detect = async function detect(data) {
   return binding.detect(data)
 }
 module.exports.detectSync = binding.detectSync
-module.exports.detectFile = fileFunction(binding.detectFile)
-module.exports.detectFileSync = fileFunctionSync(binding.detectFileSync)
+module.exports.detectFile = fileFunction(binding.detectFile, binding)
+module.exports.detectFileSync = fileFunctionSync(binding.detectFileSync, binding)
 module.exports.detectPrefixLenSync = binding.detectPrefixLenSync
 module.exports.detectStream = streamFunction(binding.detectPrefixLenSync, binding.detectSync)
 module.exports.supportedFormats = binding.supportedFormats

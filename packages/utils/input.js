@@ -2,30 +2,47 @@
 
 // Helpers for the functions that take a file path or a stream.
 
-const { fileURLToPath } = require('node:url')
+const { isAbsolute, resolve } = require('node:path')
 const { ReadableStream } = require('node:stream/web')
+const { fileURLToPath } = require('node:url')
 
 const { invalidType, isUint8Array } = require('./args.js')
 
+// Returns true when `binding`, the exports of the generated `binding.js`, is
+// the WebAssembly build.
+function isWasi(binding) {
+  return binding !== undefined && binding.__napiBindingTarget === 'wasm32-wasi'
+}
+
 // Converts a path argument to a string. A `URL` must use the `file:` scheme.
-function toPath(path) {
-  if (typeof path === 'string') return path
+//
+// The WebAssembly build reads files through WASI. WASI resolves a relative
+// path against the root directory and not against the working directory of
+// the process. When `binding` is the WebAssembly build, a relative path
+// becomes absolute.
+function toPath(path, binding) {
+  if (typeof path === 'string') {
+    // An empty path stays empty, so that it gives ENOENT as in Node.js.
+    return isWasi(binding) && path !== '' && !isAbsolute(path) ? resolve(path) : path
+  }
   if (path instanceof URL) return fileURLToPath(path)
   throw invalidType('"path" argument', 'of type string or an instance of URL', path)
 }
 
-// Wraps the native function of a synchronous file function.
-function fileFunctionSync(fn) {
+// Wraps the native function of a synchronous file function. `binding` is
+// the exports of the generated `binding.js` that `fn` comes from.
+function fileFunctionSync(fn, binding) {
   return function fileFunctionSync(path) {
-    return fn(toPath(path))
+    return fn(toPath(path, binding))
   }
 }
 
 // Wraps the native function of an asynchronous file function. The function
-// always returns a promise.
-function fileFunction(fn) {
+// always returns a promise. `binding` is the exports of the generated
+// `binding.js` that `fn` comes from.
+function fileFunction(fn, binding) {
   return async function fileFunction(path) {
-    return fn(toPath(path))
+    return fn(toPath(path, binding))
   }
 }
 

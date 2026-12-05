@@ -49,6 +49,10 @@ more bindings need it. `args.js` has the helpers for argument checks, and
 - Bump the version of `@swc/anyformat-utils` when you change it, because the
   Publish workflow skips a version that is already published.
 - Add each new file to the `files` list of its `package.json`.
+- Pass the `binding` object to `fileFunction`, `fileFunctionSync`, and
+  `toPath`, for example `fileFunction(binding.detectFile, binding)`. When the
+  WebAssembly build is loaded, these helpers make a relative path absolute,
+  because WASI resolves a relative path against the root directory.
 - The `test` task of each binding lists `packages/**` as a Turborepo input.
   A change to `packages/utils` makes Turborepo run the binding tests again.
 
@@ -66,6 +70,16 @@ more bindings need it. `args.js` has the helpers for argument checks, and
   The `test` task runs `build:debug` first, so it also regenerates
   `binding.js` and `binding.d.ts`.
 - Test all packages: `pnpm turbo run test --filter='./bindings/node/*'`.
+- Test all packages with the WebAssembly modules. CI runs the same commands:
+
+  ```sh
+  rustup target add wasm32-wasip1-threads
+  pnpm --filter './bindings/node/*' --workspace-concurrency=1 run build:debug --target wasm32-wasip1-threads
+  NAPI_RS_FORCE_WASI=error pnpm --filter './bindings/node/*' run test
+  ```
+
+  `NAPI_RS_FORCE_WASI=error` makes the loader use the WebAssembly module and
+  fail when it cannot load it. The values `1` and `0` have no effect.
 
 ## Add or change a function
 

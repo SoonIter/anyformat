@@ -17,12 +17,12 @@ module.exports.detectVersion = async function detectVersion(data) {
   return binding.detectVersion(data)
 }
 module.exports.detectVersionSync = binding.detectVersionSync
-module.exports.detectVersionFile = fileFunction(binding.detectVersionFile)
-module.exports.detectVersionFileSync = fileFunctionSync(binding.detectVersionFileSync)
+module.exports.detectVersionFile = fileFunction(binding.detectVersionFile, binding)
+module.exports.detectVersionFileSync = fileFunctionSync(binding.detectVersionFileSync, binding)
 module.exports.isPdf = async function isPdf(data) {
   return binding.isPdf(data)
 }
 module.exports.isPdfSync = binding.isPdfSync
-module.exports.isPdfFile = fileFunction(binding.isPdfFile)
-module.exports.isPdfFileSync = fileFunctionSync(binding.isPdfFileSync)
+module.exports.isPdfFile = fileFunction(binding.isPdfFile, binding)
+module.exports.isPdfFileSync = fileFunctionSync(binding.isPdfFileSync, binding)
 module.exports.isPdfStream = streamFunction(headerPrefixLen, binding.isPdfSync)
