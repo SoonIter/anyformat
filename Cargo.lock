@@ -208,6 +208,7 @@ version = "0.2.1"
 dependencies = [
  "anyformat",
  "anyformat_napi",
+ "anyformat_pdf",
  "napi",
  "napi-build",
  "napi-derive",
@@ -218,6 +219,7 @@ name = "anyformat_pdf_python"
 version = "0.2.1"
 dependencies = [
  "anyformat",
+ "anyformat_pdf",
  "pyo3",
  "pyo3-build-config",
 ]
