@@ -1,8 +1,8 @@
 /* Charts for benchmark results in the documentation. */
 
 .af-chart {
-  --af-series-1: #257de0;
-  --af-series-2: #f47230;
+  --af-series-1: var(--rp-c-brand, #e05315);
+  --af-series-2: #257de0;
   --af-other: #a3a3a3;
   --af-grid: #e7e7e7;
   --af-axis: #c2c2c2;
@@ -17,8 +17,8 @@
 }
 
 html.dark .af-chart {
-  --af-series-1: #338ced;
-  --af-series-2: #e76624;
+  --af-series-1: var(--rp-c-brand, #f97316);
+  --af-series-2: #38bdf8;
   --af-other: #6b6b6b;
   --af-grid: #303030;
   --af-axis: #474747;
