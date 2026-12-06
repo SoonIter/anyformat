@@ -7,3 +7,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
+
+[dependencies]
+lopdf = { workspace = true }
+stringprep = { workspace = true }
+
+[dev-dependencies]
+aes = { workspace = true }
+sha2 = { workspace = true }

@@ -8,9 +8,16 @@
 #![deny(unsafe_code)]
 
 mod error;
+mod info;
+mod load;
 mod ranges;
 mod selection;
+#[cfg(test)]
+mod test_pdf;
+mod tree;
 
 pub use error::{Error, ErrorKind, Result};
+pub use info::{PageBox, PageInfo, PdfInfo, Rect, read_pdf_info};
+pub use load::Password;
 pub use ranges::{MAX_PAGE_COUNT, parse_page_ranges};
 pub use selection::{PageRange, SelectionItem, has_page_index, resolve_selection};
