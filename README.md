@@ -211,6 +211,25 @@ you add a binding function, update the type stub and export the function from
 without a Python interpreter. maturin replaces that configuration when it
 builds wheels.
 
+### Benchmarks
+
+The Rust crates `anyformat`, `anyformat_image`, and `anyformat_audio` have
+benchmarks in their `benches` directory. They use
+[Divan](https://github.com/nvzqz/divan) through the CodSpeed compatibility
+layer `codspeed-divan-compat`. The inputs are synthetic files that the
+benchmarks make at startup, so they do not need the Git LFS samples.
+
+```sh
+cargo bench -p anyformat_image                        # all benchmarks of one crate
+cargo bench -p anyformat_image -- --test              # run each benchmark once
+cargo bench -p anyformat_image --bench image -- hash  # only the hash benchmarks
+```
+
+The `Benchmark` workflow (`.github/workflows/benchmark.yml`) runs the
+benchmarks on [CodSpeed](https://codspeed.io) for each push to `main` and for
+each pull request that changes Rust code. CodSpeed reports the performance
+change on the pull request.
+
 ## Release
 
 The [Publish workflow](.github/workflows/publish.yml) builds and publishes the

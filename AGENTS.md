@@ -57,6 +57,7 @@ Run the commands from the repository root. Install the workspace first with
 | Tests of all Node.js packages | `pnpm turbo run test --filter='./bindings/node/*'`         |
 | Tests of all Python packages  | `pnpm turbo run test --filter='./bindings/python/*'`       |
 | Build the documentation site  | `pnpm turbo run build --filter=@swc/anyformat-docs`        |
+| Benchmarks of one Rust crate  | `cargo bench -p anyformat_image --locked`                  |
 
 - Clippy runs with `-D warnings`. A warning fails CI.
 - Cargo commands in CI use `--locked`. If you change a dependency, commit the
@@ -156,6 +157,10 @@ Git LFS stores binary sample files, for example test fixtures.
   and Python tests on Linux, macOS, and Windows. It also runs the Node.js
   tests with the WebAssembly modules on Linux. The `CI Done` job fails when
   any of these jobs does not succeed.
+- The `Benchmark` workflow (`.github/workflows/benchmark.yml`) runs the Rust
+  benchmarks on CodSpeed for each push to `main` and for each pull request
+  that changes Rust code. CodSpeed comments on the pull request with the
+  performance change.
 - The `Binary size` workflow (`.github/workflows/binary-size.yml`) builds the
   native module of each binding package and the WebAssembly module of each
   Node.js package for the base branch and for the pull request. It comments on the pull request with the packages whose size
