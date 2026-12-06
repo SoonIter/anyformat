@@ -11,6 +11,9 @@ export default defineConfig({
   title: 'anyformat',
   description:
     'High-performance processing for the file formats of the web, written in Rust and published for Node.js and Python.',
+  icon: '/logo.svg',
+  logo: '/logo.svg',
+  logoText: 'anyformat',
   themeConfig: {
     nav: [
       { text: 'Guide', link: '/guide/introduction' },
@@ -110,6 +113,9 @@ export default defineConfig({
       ],
     },
     socialLinks: [{ icon: 'github', mode: 'link', content: repository }],
+    footer: {
+      message: 'Released under the Apache-2.0 License.',
+    },
     editLink: {
       docRepoBaseUrl: `${repository}/tree/main/apps/docs/docs`,
     },
