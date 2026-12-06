@@ -15,12 +15,17 @@ version = "0.2.0"
 [[package]]
 name = "anyformat_audio"
 version = "0.2.0"
+dependencies = [
+ "anyformat",
+ "flate2",
+]
 
 [[package]]
 name = "anyformat_audio_node"
 version = "0.2.0"
 dependencies = [
  "anyformat",
+ "anyformat_audio",
  "anyformat_napi",
  "napi",
  "napi-build",
@@ -32,6 +37,7 @@ name = "anyformat_audio_python"
 version = "0.2.0"
 dependencies = [
  "anyformat",
+ "anyformat_audio",
  "pyo3",
  "pyo3-build-config",
 ]
