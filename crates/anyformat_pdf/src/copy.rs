@@ -50,10 +50,10 @@
 //!   registers its id in the scope ([`Scope::objects`]), so that the other
 //!   references to it map to the new object; an object that a rule removes
 //!   is in [`Scope::removed`], and references to it become null. So the
-//!   structures are built before the pages are copied, the structure tree
-//!   first (the outline needs its removed elements). Only the optional
-//!   content is built after the copy, because it needs to know which
-//!   objects the copied pages use.
+//!   structures are built before the pages are copied: the form first, then
+//!   the structure tree (the outline needs its removed elements). Only the
+//!   optional content is built after the copy, because it needs to know
+//!   which objects the copied pages use.
 //! - **Outlines.** The outline items of each scope are copied once, at
 //!   their part, without the items of pages that are not in the output, and
 //!   each part with `outline` gets an item (see `outlines`).
@@ -69,17 +69,32 @@
 //!   without the elements of pages that are not in the output (see
 //!   `structure`). The other pages, and the later occurrences of a page,
 //!   are not tagged.
-//!
-//! The form fields of layer 5 plug in at the places marked `TODO(layer 5)`:
-//! the `formFields` option in [`Plan`], the widgets of later occurrences in
-//! `copy_page`, and the `/AcroForm` of the catalogs. Like the structures
-//! above, layer 5 can build the output form in a function of [`Copier`]
-//! that runs before the pages are copied (registering the fields that it
-//! writes or removes in the scopes), and set `/AcroForm` in
-//! `set_document_data`.
+//! - **Form fields.** The form is built first, before the other
+//!   structures, because it writes the field objects itself (see `forms`).
+//!   The engine reads the field tree of each source once, and repairs it on
+//!   the way (widgets missing from `/Kids`, cycles, widgets outside
+//!   `/Fields`). The fields whose widgets are on pages in the output are
+//!   copied, with only those widgets; the main *instance* of each scope has
+//!   the widgets of the first occurrences of its pages, and each later
+//!   occurrence of a page is an instance with its own copies of the fields
+//!   of its widgets. The sources that are not the base document join their
+//!   flat radio-button groups into one field. The base fields come first,
+//!   then the fields of the other instances in output page order, and a
+//!   top-level field whose name another instance already has is renamed or
+//!   joined, as the `formFields` option ([`Plan::form_fields`]) says. The
+//!   form step registers the fields that it writes in [`Scope::objects`]
+//!   and the fields that leave in [`Scope::removed`], and leaves a
+//!   [`WidgetEdit`] for each widget copy, which `copy_page` applies: the new
+//!   `/Parent`, a new `/T`, or the removal of the field entries of a widget
+//!   that joins another field. The output `/AcroForm` keeps the settings of
+//!   the base form, and gets new `/Fields`, `/CO`, `/DA`, `/Q`, `/DR`, and
+//!   `/NeedAppearances`; the `/DA` strings of a source whose fonts are
+//!   renamed in `/DR` change with them. `/XFA` stays only when the fields of
+//!   its source do not change.
 
 mod actions;
 mod analysis;
+mod forms;
 mod labels;
 mod names;
 mod optional;
@@ -96,9 +111,11 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use self::actions::Targets;
 pub(crate) use self::analysis::Source;
+use self::forms::WidgetEdit;
 use self::names::{Namespace, suffixed};
 use crate::error::{Error, Result};
 use crate::info::read_rotation;
+use crate::merge::FormFields;
 use crate::rotate::{RotateMode, rotated};
 use crate::tree::{Inheritable, PageRef, get};
 use crate::write::{
@@ -132,8 +149,9 @@ pub(crate) struct Plan<'p> {
     /// The part of the base document.
     pub(crate) base: Option<usize>,
     /// Keep the page labels.
-    // TODO(layer 5): the `formFields` option.
     pub(crate) page_labels: bool,
+    /// What to do with form fields whose names conflict.
+    pub(crate) form_fields: FormFields,
 }
 
 /// Copies the pages of `plan` and writes the output file with `options`.
@@ -216,6 +234,9 @@ pub(crate) fn copy_pages(sources: &[Source<'_>], plan: Plan<'_>) -> Result<Docum
     }
     let names = copier.assign_names();
     let data = DocumentData {
+        // The form first: it registers its fields, which other structures
+        // can refer to.
+        form: copier.forms(&occurrences, plan.form_fields)?,
         // The structure tree first: the outline needs its removed elements.
         structure: copier.structure()?,
         threads: copier.threads()?,
@@ -266,6 +287,8 @@ pub(crate) fn copy_pages(sources: &[Source<'_>], plan: Plan<'_>) -> Result<Docum
 
 /// The document-level data that the engine builds again for each output.
 struct DocumentData {
+    /// The interactive form.
+    form: Option<ObjectId>,
     /// The root of the outline.
     outline: Option<ObjectId>,
     /// The page labels.
@@ -354,6 +377,11 @@ struct Copier<'s, 'a> {
     catalog: ObjectId,
     /// The scope of the base document.
     base: Option<usize>,
+    /// The edits of the widget copies, by output id (see `forms`).
+    widget_edits: HashMap<ObjectId, WidgetEdit>,
+    /// The fonts of the form resources of each source that have a new
+    /// name in the output (see `forms`).
+    font_renames: Vec<HashMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl<'s, 'a> Copier<'s, 'a> {
@@ -366,6 +394,8 @@ impl<'s, 'a> Copier<'s, 'a> {
             queue: Vec::new(),
             catalog: (0, 0),
             base: None,
+            widget_edits: HashMap::new(),
+            font_renames: sources.iter().map(|_| HashMap::new()).collect(),
         }
     }
 
@@ -605,9 +635,14 @@ impl<'s, 'a> Copier<'s, 'a> {
         self.out.objects.insert(occurrence.id, page);
 
         for &(_, dict, out) in &occurrence.builds {
-            // TODO(layer 5): the widgets of a second or later occurrence of a
-            // page follow `formFields`.
+            // The form step decides the field of each widget copy.
+            let edit = self.widget_edits.remove(&out);
             let mut annot = dict.clone();
+            if let Some(edit) = &edit {
+                edit.prepare(&mut annot, doc);
+            }
+            let source = self.scopes[scope].source;
+            forms::rename_da(&mut annot, doc, &self.font_renames[source]);
             let had_page = annot.has(b"P");
             if !tagged {
                 remove_key(&mut annot, b"StructParent");
@@ -630,6 +665,9 @@ impl<'s, 'a> Copier<'s, 'a> {
                 if had_page {
                     annot.set("P", occurrence.id);
                 }
+                if let Some(edit) = edit {
+                    edit.apply(annot);
+                }
             }
             self.out.objects.insert(out, annot);
         }
@@ -639,7 +677,6 @@ impl<'s, 'a> Copier<'s, 'a> {
     /// Writes the catalog of an output without a base document. It holds
     /// only the data that belongs to the copied pages.
     fn new_catalog(&mut self, root: ObjectId) {
-        // TODO(layer 5): the form fields of the copied pages.
         let mut catalog = Dictionary::new();
         catalog.set("Type", "Catalog");
         catalog.set("Pages", root);
@@ -675,8 +712,7 @@ impl<'s, 'a> Copier<'s, 'a> {
         remove_key(&mut catalog, b"Threads");
         remove_key(&mut catalog, b"OCProperties");
         remove_key(&mut catalog, b"StructTreeRoot");
-        // TODO(layer 5): the form fields of the base document and of the
-        // other sources.
+        remove_key(&mut catalog, b"AcroForm");
         if !unchanged
             && let Some(Object::Dictionary(preferences)) = get(doc, &catalog, b"ViewerPreferences")
             && preferences.has(b"PrintPageRange")
@@ -718,6 +754,9 @@ impl<'s, 'a> Copier<'s, 'a> {
         let Ok(catalog) = self.out.get_dictionary_mut(self.catalog) else {
             return;
         };
+        if let Some(form) = data.form {
+            catalog.set("AcroForm", form);
+        }
         if let Some(outline) = data.outline {
             catalog.set("Outlines", outline);
         }
