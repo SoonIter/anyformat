@@ -1,5 +1,6 @@
 //! Python binding for `anyformat_image`.
 
+use std::ffi::CStr;
 use std::io;
 use std::path::PathBuf;
 
@@ -23,60 +24,105 @@ use anyformat_image::{
     PixelFormat, ResizeFilter, ResizeFit,
 };
 use pyo3::basic::CompareOp;
-use pyo3::create_exception;
 use pyo3::exceptions::{PyBlockingIOError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple, PyType};
 
-create_exception!(
-    anyformat_image,
-    UnsupportedFormatError,
-    PyValueError,
-    "The format is unknown, has no implementation of the operation, or is not allowed."
-);
-create_exception!(
-    anyformat_image,
-    ImageDecodeError,
-    PyValueError,
-    "The data is not a valid file of its format."
-);
-create_exception!(
-    anyformat_image,
-    ImageEncodeError,
-    PyValueError,
-    "The encoder cannot encode the image with the options."
-);
-create_exception!(
-    anyformat_image,
-    ImageLimitError,
-    PyValueError,
-    "The image has more pixels than `max_pixels` allows."
-);
-create_exception!(
-    anyformat_image,
-    InvalidImageError,
-    PyValueError,
-    "The dimensions or the pixel data of a raw image are not valid."
-);
-create_exception!(
-    anyformat_image,
-    ImageSizeMismatchError,
-    PyValueError,
-    "The two images have different dimensions."
-);
+/// The exception classes of the module, in the order of `ErrorClass`: the
+/// name, the qualified name, and the docstring. Each class is a subclass of
+/// `ValueError`.
+const ERROR_CLASSES: [(&str, &CStr, &CStr); 6] = [
+    (
+        "UnsupportedFormatError",
+        c"anyformat_image.UnsupportedFormatError",
+        c"The format is unknown, has no implementation of the operation, or is not allowed.",
+    ),
+    (
+        "ImageDecodeError",
+        c"anyformat_image.ImageDecodeError",
+        c"The data is not a valid file of its format.",
+    ),
+    (
+        "ImageEncodeError",
+        c"anyformat_image.ImageEncodeError",
+        c"The encoder cannot encode the image with the options.",
+    ),
+    (
+        "ImageLimitError",
+        c"anyformat_image.ImageLimitError",
+        c"The image has more pixels than `max_pixels` allows.",
+    ),
+    (
+        "InvalidImageError",
+        c"anyformat_image.InvalidImageError",
+        c"The dimensions or the pixel data of a raw image are not valid.",
+    ),
+    (
+        "ImageSizeMismatchError",
+        c"anyformat_image.ImageSizeMismatchError",
+        c"The two images have different dimensions.",
+    ),
+];
+
+/// An index in `ERROR_CLASSES`.
+#[derive(Clone, Copy)]
+enum ErrorClass {
+    UnsupportedFormat,
+    Decode,
+    Encode,
+    Limit,
+    InvalidImage,
+    SizeMismatch,
+}
+
+/// The exception classes of `ERROR_CLASSES`. One cell for all classes
+/// instead of one `create_exception!` for each class makes the module
+/// smaller.
+static ERROR_TYPES: PyOnceLock<Vec<Py<PyType>>> = PyOnceLock::new();
+
+fn error_types(py: Python<'_>) -> PyResult<&[Py<PyType>]> {
+    let types = ERROR_TYPES.get_or_try_init(py, || {
+        let base = py.get_type::<PyValueError>();
+        let mut types = Vec::with_capacity(ERROR_CLASSES.len());
+        for (_, name, doc) in ERROR_CLASSES {
+            types.push(PyErr::new_type(py, name, Some(doc), Some(&base), None)?);
+        }
+        Ok::<_, PyErr>(types)
+    })?;
+    Ok(types)
+}
+
+/// Makes an exception of a class of `ERROR_CLASSES`, or of `ValueError` for
+/// `None`.
+#[cold]
+#[inline(never)]
+fn new_error(py: Python<'_>, class: Option<ErrorClass>, message: String) -> PyErr {
+    let class = match class {
+        Some(class) => match error_types(py) {
+            Ok(types) => types[class as usize].bind(py).clone(),
+            Err(error) => return error,
+        },
+        None => py.get_type::<PyValueError>(),
+    };
+    PyErr::from_type(class, message)
+}
 
 /// Converts an error of the family crate to a Python exception.
+#[cold]
+#[inline(never)]
 fn to_py_err(py: Python<'_>, error: ImageError) -> PyErr {
     let message = error.to_string();
-    let err = match error.without_input() {
-        ImageError::UnsupportedFormat { .. } => UnsupportedFormatError::new_err(message),
-        ImageError::Decode { .. } => ImageDecodeError::new_err(message),
-        ImageError::Encode { .. } => ImageEncodeError::new_err(message),
-        ImageError::Limit { .. } => ImageLimitError::new_err(message),
-        ImageError::InvalidImage { .. } => InvalidImageError::new_err(message),
-        ImageError::SizeMismatch { .. } => ImageSizeMismatchError::new_err(message),
-        _ => PyValueError::new_err(message),
+    let class = match error.without_input() {
+        ImageError::UnsupportedFormat { .. } => Some(ErrorClass::UnsupportedFormat),
+        ImageError::Decode { .. } => Some(ErrorClass::Decode),
+        ImageError::Encode { .. } => Some(ErrorClass::Encode),
+        ImageError::Limit { .. } => Some(ErrorClass::Limit),
+        ImageError::InvalidImage { .. } => Some(ErrorClass::InvalidImage),
+        ImageError::SizeMismatch { .. } => Some(ErrorClass::SizeMismatch),
+        _ => None,
     };
+    let err = new_error(py, class, message);
     let value = err.value(py);
     let set = || -> PyResult<()> {
         if !matches!(
@@ -98,8 +144,14 @@ fn to_py_err(py: Python<'_>, error: ImageError) -> PyErr {
     }
 }
 
-fn invalid_image(message: String) -> PyErr {
-    InvalidImageError::new_err(format!("invalid image: {message}"))
+#[cold]
+#[inline(never)]
+fn invalid_image(py: Python<'_>, message: String) -> PyErr {
+    new_error(
+        py,
+        Some(ErrorClass::InvalidImage),
+        format!("invalid image: {message}"),
+    )
 }
 
 /// A format identified by `detect`.
@@ -206,7 +258,7 @@ fn bytes_of<'py>(data: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
         .getattr("memoryview")?
         .call1((data,))
         .map_err(|_| {
-            PyTypeError::new_err(format!(
+            type_error(format!(
                 "expected a bytes-like object, not {}",
                 data.get_type()
                     .name()
@@ -216,12 +268,35 @@ fn bytes_of<'py>(data: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
     Ok(view.call_method0("tobytes")?.cast_into::<PyBytes>()?)
 }
 
+/// Makes a `ValueError`. The error paths call this function and do not
+/// inline the constructor, so that the module is smaller.
+#[cold]
+#[inline(never)]
+fn value_error(message: String) -> PyErr {
+    PyValueError::new_err(message)
+}
+
+/// Makes a `TypeError`, as `value_error` makes a `ValueError`.
+#[cold]
+#[inline(never)]
+fn type_error(message: String) -> PyErr {
+    PyTypeError::new_err(message)
+}
+
+/// Raises `TypeError` for a `bool`, which is a subclass of `int`.
+fn reject_bool(option: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(type_error(format!("{option} must be an integer, not bool")));
+    }
+    Ok(())
+}
+
 fn parse_format(name: &str) -> PyResult<ImageFormat> {
     ImageFormat::ALL
         .iter()
         .copied()
         .find(|format| format.as_str() == name)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown image format '{name}'")))
+        .ok_or_else(|| value_error(format!("unknown image format '{name}'")))
 }
 
 /// Extracts `formats`: a sequence of format names, or None.
@@ -231,9 +306,11 @@ fn parse_formats(names: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<ImageF
     };
     let message = "formats must be a sequence of format names, for example ['png']";
     if names.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(format!("{message}, not a string")));
+        return Err(type_error(format!("{message}, not a string")));
     }
-    let names: Vec<String> = names.extract().map_err(|_| PyTypeError::new_err(message))?;
+    let names: Vec<String> = names
+        .extract()
+        .map_err(|_| type_error(message.to_owned()))?;
     names
         .iter()
         .map(|name| parse_format(name))
@@ -243,10 +320,9 @@ fn parse_formats(names: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<ImageF
 
 /// Lists the names of the values for an error message, for example
 /// `'apply' or 'ignore'`.
-fn one_of<T: Copy>(all: &[T], as_str: fn(T) -> &'static str) -> String {
-    let names: Vec<String> = all
-        .iter()
-        .map(|value| format!("'{}'", as_str(*value)))
+fn one_of(count: usize, name: &dyn Fn(usize) -> &'static str) -> String {
+    let names: Vec<String> = (0..count)
+        .map(|index| format!("'{}'", name(index)))
         .collect();
     match names.as_slice() {
         [] => String::new(),
@@ -256,33 +332,38 @@ fn one_of<T: Copy>(all: &[T], as_str: fn(T) -> &'static str) -> String {
     }
 }
 
+/// Finds the index of `value` in the names of `count` values. The function
+/// is not generic, so that the module has one copy for all enums.
+#[inline(never)]
+fn find_name(
+    option: &str,
+    value: &str,
+    count: usize,
+    name: &dyn Fn(usize) -> &'static str,
+) -> PyResult<usize> {
+    match (0..count).find(|&index| name(index) == value) {
+        Some(index) => Ok(index),
+        None => Err(value_error(format!(
+            "{option} must be {}, not '{value}'",
+            one_of(count, name)
+        ))),
+    }
+}
+
 fn parse_name<T: Copy>(
     option: &str,
     value: &str,
     all: &[T],
     as_str: fn(T) -> &'static str,
 ) -> PyResult<T> {
-    all.iter()
-        .copied()
-        .find(|candidate| as_str(*candidate) == value)
-        .ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "{option} must be {}, not '{value}'",
-                one_of(all, as_str)
-            ))
-        })
+    find_name(option, value, all.len(), &|index| as_str(all[index])).map(|index| all[index])
 }
 
 /// Extracts an integer from 1 to `max`. A Python integer out of the range
 /// of the Rust type raises `ValueError`, not `OverflowError`.
 fn positive_int(option: &str, value: &Bound<'_, PyAny>, max: u64) -> PyResult<u64> {
-    if value.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "{option} must be an integer, not bool"
-        )));
-    }
-    let range_error =
-        || PyValueError::new_err(format!("{option} must be an integer from 1 to {max}"));
+    reject_bool(option, value)?;
+    let range_error = || value_error(format!("{option} must be an integer from 1 to {max}"));
     match value.extract::<u64>() {
         Ok(value) if (1..=max).contains(&value) => Ok(value),
         Ok(_) => Err(range_error()),
@@ -294,13 +375,8 @@ fn positive_int(option: &str, value: &Bound<'_, PyAny>, max: u64) -> PyResult<u6
 /// Extracts an integer from `min` to `max`. A value of the wrong type raises
 /// `TypeError`, and a value out of the range raises `ValueError`.
 fn int_in_range(option: &str, value: &Bound<'_, PyAny>, min: u32, max: u32) -> PyResult<u32> {
-    if value.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "{option} must be an integer, not bool"
-        )));
-    }
-    let range_error =
-        || PyValueError::new_err(format!("{option} must be an integer from {min} to {max}"));
+    reject_bool(option, value)?;
+    let range_error = || value_error(format!("{option} must be an integer from {min} to {max}"));
     match value.extract::<i64>() {
         Ok(value) => u32::try_from(value)
             .ok()
@@ -316,9 +392,9 @@ fn int_in_range(option: &str, value: &Bound<'_, PyAny>, min: u32, max: u32) -> P
 fn fraction(option: &str, value: &Bound<'_, PyAny>) -> PyResult<f64> {
     match value.extract::<f64>() {
         Ok(value) => Ok(value),
-        Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => Err(
-            PyValueError::new_err(format!("{option} must be from 0 to 1")),
-        ),
+        Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
+            Err(value_error(format!("{option} must be from 0 to 1")))
+        }
         Err(error) => Err(error),
     }
 }
@@ -331,22 +407,20 @@ fn parse_color(option: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Optio
     };
     let message = || format!("{option} must be a sequence of three integers from 0 to 255");
     if value.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(message()));
+        return Err(type_error(message()));
     }
-    let items: Vec<Bound<'_, PyAny>> = value
-        .extract()
-        .map_err(|_| PyTypeError::new_err(message()))?;
+    let items: Vec<Bound<'_, PyAny>> = value.extract().map_err(|_| type_error(message()))?;
     let mut color = [0u8; 3];
     if items.len() != 3 {
-        return Err(PyValueError::new_err(message()));
+        return Err(value_error(message()));
     }
     for (channel, item) in color.iter_mut().zip(&items) {
         *channel = match item.extract::<i64>() {
-            Ok(value) => u8::try_from(value).map_err(|_| PyValueError::new_err(message()))?,
+            Ok(value) => u8::try_from(value).map_err(|_| value_error(message()))?,
             Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => {
-                return Err(PyValueError::new_err(message()));
+                return Err(value_error(message()));
             }
-            Err(_) => return Err(PyTypeError::new_err(message())),
+            Err(_) => return Err(type_error(message())),
         };
     }
     Ok(Some(color))
@@ -356,11 +430,8 @@ fn parse_color(option: &str, value: Option<&Bound<'_, PyAny>>) -> PyResult<Optio
 /// `TypeError`, and a value out of the range raises `InvalidImageError`, also
 /// when it does not fit a Rust integer.
 fn dimension(name: &str, value: &Bound<'_, PyAny>) -> PyResult<u32> {
-    if value.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "{name} must be an integer, not bool"
-        )));
-    }
+    let py = value.py();
+    reject_bool(name, value)?;
     let value = match value.extract::<i64>() {
         Ok(value) => value,
         Err(error) if error.is_instance_of::<PyOverflowError>(value.py()) => i64::MAX,
@@ -370,10 +441,13 @@ fn dimension(name: &str, value: &Bound<'_, PyAny>) -> PyResult<u32> {
         .ok()
         .filter(|value| (1..=anyformat_image::MAX_DIMENSION).contains(value))
         .ok_or_else(|| {
-            invalid_image(format!(
-                "{name} must be an integer from 1 to {}, not {value}",
-                anyformat_image::MAX_DIMENSION
-            ))
+            invalid_image(
+                py,
+                format!(
+                    "{name} must be an integer from 1 to {}, not {value}",
+                    anyformat_image::MAX_DIMENSION
+                ),
+            )
         })
 }
 
@@ -427,6 +501,13 @@ struct RawImage {
     data: Py<PyBytes>,
 }
 
+/// Copies a raw image of the family crate to a new `RawImage` object. The
+/// image is dropped after its copy.
+#[inline(never)]
+fn raw_image_py(py: Python<'_>, image: anyformat_image::RawImage) -> PyResult<Py<RawImage>> {
+    Py::new(py, RawImage::from_core(py, image))
+}
+
 impl RawImage {
     fn from_core(py: Python<'_>, image: anyformat_image::RawImage) -> Self {
         Self {
@@ -438,8 +519,12 @@ impl RawImage {
     }
 
     fn image<'a>(&self, data: &'a [u8]) -> anyformat_image::RawImageRef<'a> {
-        anyformat_image::RawImageRef::new(self.width, self.height, self.pixel_format, data)
-            .expect("checked in the constructor")
+        match anyformat_image::RawImageRef::new(self.width, self.height, self.pixel_format, data) {
+            Ok(image) => image,
+            // `unreachable!` does not format the error, so that the module
+            // does not need the `Debug` implementation of `ImageError`.
+            Err(_) => unreachable!("checked in the constructor"),
+        }
     }
 }
 
@@ -789,6 +874,15 @@ impl DecodeOptions {
     }
 }
 
+/// Returns the options of a `decode` argument, or the default options for
+/// None.
+#[inline(never)]
+fn decode_options_of(decode: Option<PyRef<'_, DecodeOptions>>) -> anyformat_image::DecodeOptions {
+    decode
+        .map(|decode| decode.options.clone())
+        .unwrap_or_default()
+}
+
 /// Encode options for PNG files.
 #[pyclass(frozen, module = "anyformat_image")]
 struct PngEncodeOptions {
@@ -1101,7 +1195,7 @@ impl CompareResult {
     fn from_core(py: Python<'_>, output: CompareImagesResult) -> PyResult<Self> {
         let diff_image = output
             .diff_image
-            .map(|image| Py::new(py, RawImage::from_core(py, image)))
+            .map(|image| raw_image_py(py, image))
             .transpose()?;
         let diff_encoded = output
             .diff_encoded
@@ -1138,12 +1232,8 @@ impl CompareResult {
             diff_encoded,
             // Each image is dropped after its copy, so that the peak memory
             // has only one more image.
-            decoded_a: decoded_a
-                .map(|image| Py::new(py, RawImage::from_core(py, image)))
-                .transpose()?,
-            decoded_b: decoded_b
-                .map(|image| Py::new(py, RawImage::from_core(py, image)))
-                .transpose()?,
+            decoded_a: decoded_a.map(|image| raw_image_py(py, image)).transpose()?,
+            decoded_b: decoded_b.map(|image| raw_image_py(py, image)).transpose()?,
         })
     }
 }
@@ -1243,6 +1333,16 @@ fn decode(
     let decoded = py
         .detach(|| anyformat_image::decode(bytes, &options))
         .map_err(|error| to_py_err(py, error))?;
+    decoded_to_py(py, decoded)
+}
+
+/// Makes the `DecodedImage` object of the result of `decode` or
+/// `decode_file`.
+#[inline(never)]
+fn decoded_to_py(
+    py: Python<'_>,
+    decoded: anyformat_image::DecodedImage,
+) -> PyResult<Py<DecodedImage>> {
     let info = info_to_py(py, decoded.info)?;
     let initializer = PyClassInitializer::from(RawImage::from_core(py, decoded.image))
         .add_subclass(DecodedImage { info });
@@ -1285,10 +1385,7 @@ fn decode_file(
         .detach(|| anyformat_image::decode_file(&file, &options))
         .map_err(|error| io_error(error, path))?
         .map_err(|error| to_py_err(py, error))?;
-    let info = info_to_py(py, decoded.info)?;
-    let initializer = PyClassInitializer::from(RawImage::from_core(py, decoded.image))
-        .add_subclass(DecodedImage { info });
-    Py::new(py, initializer)
+    decoded_to_py(py, decoded)
 }
 
 /// Encodes a raw image in the format that `options` selects.
@@ -1379,8 +1476,8 @@ fn compare_images(
 ) -> PyResult<CompareResult> {
     let window_size = window_size
         .map(|size| {
-            positive_int("window_size", size, u64::from(u32::MAX))
-                .map(|size| u32::try_from(size).expect("a u32"))
+            // The value is from 1 to `u32::MAX`, so it fits in u32.
+            positive_int("window_size", size, u64::from(u32::MAX)).map(|size| size as u32)
         })
         .transpose()?;
     let ignore_mask = ignore_mask.map(bytes_of).transpose()?;
@@ -1389,7 +1486,7 @@ fn compare_images(
         Some(value) if value.is_instance_of::<PyString>() => {
             let name: String = value.extract()?;
             if name != "raw" {
-                return Err(PyValueError::new_err(format!(
+                return Err(value_error(format!(
                     "diff must be 'raw', encode options, or None, not '{name}'"
                 )));
             }
@@ -1430,9 +1527,7 @@ fn compare_images(
     compare.ignore_mask = ignore_mask.as_ref().map(|mask| mask.as_bytes());
     let mut options = CompareImagesOptions::default();
     options.compare = compare;
-    options.decode = decode
-        .map(|decode| decode.options.clone())
-        .unwrap_or_default();
+    options.decode = decode_options_of(decode);
     options.diff = diff;
     options.decoded = decoded.unwrap_or(false);
 
@@ -1505,9 +1600,7 @@ fn ssim(
     let b = Input::new(b)?;
     let mut options = anyformat_image::ssim::SsimOptions::default();
     options.map = map.unwrap_or(false);
-    options.decode = decode
-        .map(|decode| decode.options.clone())
-        .unwrap_or_default();
+    options.decode = decode_options_of(decode);
 
     let (a, b) = (a.core(), b.core());
     let result = py
@@ -1517,7 +1610,7 @@ fn ssim(
         ssim: result.ssim,
         map: result
             .map
-            .map(|image| Py::new(py, RawImage::from_core(py, image)))
+            .map(|image| raw_image_py(py, image))
             .transpose()?,
     })
 }
@@ -1529,7 +1622,7 @@ fn image_output(value: Option<&Bound<'_, PyAny>>) -> PyResult<ImageOutput> {
         Some(value) if value.is_instance_of::<PyString>() => {
             let name: String = value.extract()?;
             if name != "raw" {
-                return Err(PyValueError::new_err(format!(
+                return Err(value_error(format!(
                     "output must be 'raw', encode options, or None, not '{name}'"
                 )));
             }
@@ -1541,9 +1634,28 @@ fn image_output(value: Option<&Bound<'_, PyAny>>) -> PyResult<ImageOutput> {
 
 fn output_to_py(py: Python<'_>, output: OutputImage) -> PyResult<Py<PyAny>> {
     Ok(match output {
-        OutputImage::Raw(image) => Py::new(py, RawImage::from_core(py, image))?.into_any(),
+        OutputImage::Raw(image) => raw_image_py(py, image)?.into_any(),
         OutputImage::Encoded(data) => PyBytes::new(py, &data).into_any().unbind(),
     })
+}
+
+/// Loads the input, a `RawImage` or an encoded file, and calls `f` with its
+/// pixels without the GIL. `f` takes `&mut dyn FnMut`, so that the module
+/// has one copy of this function for all callers.
+fn with_loaded(
+    py: Python<'_>,
+    image: &Bound<'_, PyAny>,
+    decode: Option<PyRef<'_, DecodeOptions>>,
+    f: &mut (dyn FnMut(anyformat_image::RawImageRef<'_>) -> Result<(), ImageError> + Send),
+) -> PyResult<()> {
+    let input = Input::new(image)?;
+    let decode = decode_options_of(decode);
+    let input = input.core();
+    py.detach(|| {
+        let loaded = input.load(&decode)?;
+        f(loaded.image())
+    })
+    .map_err(|error| to_py_err(py, error))
 }
 
 /// Loads the input, applies `transform` without the GIL, and makes the output.
@@ -1552,23 +1664,20 @@ fn transform_image(
     image: &Bound<'_, PyAny>,
     decode: Option<PyRef<'_, DecodeOptions>>,
     output: ImageOutput,
-    transform: impl FnOnce(
-        anyformat_image::RawImageRef<'_>,
-    ) -> Result<anyformat_image::RawImage, ImageError>
-    + Send,
+    transform: &(
+         dyn Fn(anyformat_image::RawImageRef<'_>) -> Result<anyformat_image::RawImage, ImageError>
+             + Sync
+     ),
 ) -> PyResult<Py<PyAny>> {
-    let input = Input::new(image)?;
-    let decode = decode
-        .map(|decode| decode.options.clone())
-        .unwrap_or_default();
-    let input = input.core();
-    let result = py
-        .detach(|| {
-            let loaded = input.load(&decode)?;
-            output.write(transform(loaded.image())?)
-        })
-        .map_err(|error| to_py_err(py, error))?;
-    output_to_py(py, result)
+    let mut result = None;
+    with_loaded(py, image, decode, &mut |image| {
+        result = Some(output.write(transform(image)?)?);
+        Ok(())
+    })?;
+    match result {
+        Some(result) => output_to_py(py, result),
+        None => unreachable!("set when with_loaded succeeds"),
+    }
 }
 
 /// Resizes an image that is a `RawImage` or an encoded file.
@@ -1618,7 +1727,7 @@ fn resize(
         options.filter = parse_name("filter", filter, ResizeFilter::ALL, ResizeFilter::as_str)?;
     }
     let output = image_output(output)?;
-    transform_image(py, image, decode, output, |image| {
+    transform_image(py, image, decode, output, &|image| {
         anyformat_image::resize(image, &options)
     })
 }
@@ -1641,7 +1750,7 @@ fn crop(
 ) -> PyResult<Py<PyAny>> {
     let rect = rect.to_core();
     let output = image_output(output)?;
-    transform_image(py, image, decode, output, |image| {
+    transform_image(py, image, decode, output, &|image| {
         anyformat_image::crop(image, rect)
     })
 }
@@ -1663,17 +1772,11 @@ fn alpha_bounds(
         .map(|value| int_in_range("min_alpha", value, 0, 255))
         .transpose()?
         .unwrap_or(255) as u8;
-    let input = Input::new(image)?;
-    let decode = decode
-        .map(|decode| decode.options.clone())
-        .unwrap_or_default();
-    let input = input.core();
-    let rect = py
-        .detach(|| {
-            let loaded = input.load(&decode)?;
-            Ok(anyformat_image::alpha_bounds(loaded.image(), min_alpha))
-        })
-        .map_err(|error| to_py_err(py, error))?;
+    let mut rect = None;
+    with_loaded(py, image, decode, &mut |image| {
+        rect = anyformat_image::alpha_bounds(image, min_alpha);
+        Ok(())
+    })?;
     Ok(rect.map(Rect::from))
 }
 
@@ -1868,7 +1971,7 @@ impl HashOperand {
         if let Ok(hex) = value.cast::<PyString>() {
             return Ok(Self::Hex(hex.to_str()?.to_owned()));
         }
-        Err(PyTypeError::new_err(format!(
+        Err(type_error(format!(
             "{name} must be an ImageHash or a str, not {}",
             value.get_type().name()?
         )))
@@ -2085,7 +2188,7 @@ fn hash_image(
             for item in hashes.try_iter()? {
                 let item = item?;
                 let spec = item.cast::<HashSpec>().map_err(|_| {
-                    PyTypeError::new_err(format!(
+                    type_error(format!(
                         "each item of hashes must be a HashSpec, not {}",
                         item.get_type()
                             .name()
@@ -2101,17 +2204,11 @@ fn hash_image(
     for options in &options {
         options.check().map_err(|error| to_py_err(py, error))?;
     }
-    let input = Input::new(image)?;
-    let decode = decode
-        .map(|decode| decode.options.clone())
-        .unwrap_or_default();
-    let input = input.core();
-    let results = py
-        .detach(|| {
-            let loaded = input.load(&decode)?;
-            anyformat_image::hash::hash_image_many(loaded.image(), &options)
-        })
-        .map_err(|error| to_py_err(py, error))?;
+    let mut results = Vec::new();
+    with_loaded(py, image, decode, &mut |image| {
+        results = anyformat_image::hash::hash_image_many(image, &options)?;
+        Ok(())
+    })?;
     if hashes.is_none() {
         let hash = results.into_iter().next().expect("one hash");
         return Ok(Py::new(py, ImageHash { hash })?.into_any());
@@ -2134,12 +2231,36 @@ fn hash_distance(py: Python<'_>, a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> 
 
 pyo3::import_exception!(io, UnsupportedOperation);
 
+/// Returns the `OSError` subclass for an I/O error of `kind`. The classes
+/// are the classes of `impl From<io::Error> for PyErr` in PyO3. This
+/// function does not make an exception, so the module does not need the
+/// constructors of that implementation.
+fn os_error_class(py: Python<'_>, kind: io::ErrorKind) -> Bound<'_, PyType> {
+    use pyo3::exceptions as e;
+    match kind {
+        io::ErrorKind::BrokenPipe => py.get_type::<e::PyBrokenPipeError>(),
+        io::ErrorKind::ConnectionRefused => py.get_type::<e::PyConnectionRefusedError>(),
+        io::ErrorKind::ConnectionAborted => py.get_type::<e::PyConnectionAbortedError>(),
+        io::ErrorKind::ConnectionReset => py.get_type::<e::PyConnectionResetError>(),
+        io::ErrorKind::Interrupted => py.get_type::<e::PyInterruptedError>(),
+        io::ErrorKind::NotFound => py.get_type::<e::PyFileNotFoundError>(),
+        io::ErrorKind::PermissionDenied => py.get_type::<e::PyPermissionError>(),
+        io::ErrorKind::AlreadyExists => py.get_type::<e::PyFileExistsError>(),
+        io::ErrorKind::WouldBlock => py.get_type::<e::PyBlockingIOError>(),
+        io::ErrorKind::TimedOut => py.get_type::<e::PyTimeoutError>(),
+        io::ErrorKind::OutOfMemory => py.get_type::<e::PyMemoryError>(),
+        io::ErrorKind::IsADirectory => py.get_type::<e::PyIsADirectoryError>(),
+        io::ErrorKind::NotADirectory => py.get_type::<e::PyNotADirectoryError>(),
+        _ => py.get_type::<e::PyOSError>(),
+    }
+}
+
 /// Makes the `OSError` subclass for an I/O error on the file at `path`, as
 /// `open` does. For example, a missing file gives `FileNotFoundError`, and
 /// the `filename` of the exception is `path`.
 fn io_error(error: io::Error, path: &Bound<'_, PyAny>) -> PyErr {
     let py = path.py();
-    let class = PyErr::from(io::Error::from(error.kind())).get_type(py);
+    let class = os_error_class(py, error.kind());
     let message = error.to_string();
     let result = match error.raw_os_error() {
         Some(code) => {
@@ -2224,28 +2345,11 @@ fn anyformat_image_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SsimResult>()?;
     m.add_class::<HashSpec>()?;
     m.add_class::<ImageHash>()?;
-    m.add(
-        "UnsupportedFormatError",
-        py.get_type::<UnsupportedFormatError>(),
-    )?;
-    m.add("ImageDecodeError", py.get_type::<ImageDecodeError>())?;
-    m.add("ImageEncodeError", py.get_type::<ImageEncodeError>())?;
-    m.add("ImageLimitError", py.get_type::<ImageLimitError>())?;
-    m.add("InvalidImageError", py.get_type::<InvalidImageError>())?;
-    m.add(
-        "ImageSizeMismatchError",
-        py.get_type::<ImageSizeMismatchError>(),
-    )?;
     // Class defaults, so that the attributes exist on an exception that
     // code creates itself, for example in a test.
-    for error_type in [
-        py.get_type::<UnsupportedFormatError>(),
-        py.get_type::<ImageDecodeError>(),
-        py.get_type::<ImageEncodeError>(),
-        py.get_type::<ImageLimitError>(),
-        py.get_type::<InvalidImageError>(),
-        py.get_type::<ImageSizeMismatchError>(),
-    ] {
+    for ((name, _, _), error_type) in ERROR_CLASSES.iter().zip(error_types(py)?) {
+        let error_type = error_type.bind(py);
+        m.add(*name, error_type)?;
         error_type.setattr("format", py.None())?;
         error_type.setattr("input", py.None())?;
     }
