@@ -725,76 +725,84 @@ const CLASS_FAINT: usize = 2;
 const CLASS_BRIGHT: usize = 8;
 /// A color pixel with a saturation of exactly 170, which is in no bin.
 const CLASS_NONE: usize = 14;
-const CLASSES: usize = 15;
 
 /// Counts the class of each pixel of `rgba` in `classes`.
 #[inline(always)]
-fn count_classes<S: Simd>(_simd: S, rgba: &[u8], luma: &[u8], classes: &mut [u64; CLASSES]) {
+fn count_classes<S: Simd>(_simd: S, rgba: &[u8], luma: &[u8], classes: &mut [u64; 256]) {
     // Classify the pixels in blocks without branches, so that the compiler
     // vectorizes the conversion to HSV, then count the classes.
-    const BLOCK: usize = 256;
+    //
+    // Each block has `BLOCK` pixels: the last pixels are in a copy with
+    // zeros after them, and only their classes are counted. The vectorized
+    // loop does not read the alpha bytes, so the compiler runs at least one
+    // pixel of the loop without SIMD. With a fixed length of 257 pixels, 256
+    // pixels use SIMD and one does not, and the compiler does not add loops
+    // for other lengths to the code of each SIMD level.
+    const BLOCK: usize = 257;
+    let (pixel_blocks, pixel_rest) = rgba.as_chunks::<{ BLOCK * 4 }>();
+    let (luma_blocks, luma_rest) = luma.as_chunks::<BLOCK>();
+    let mut last = ([0u8; BLOCK * 4], [0u8; BLOCK]);
+    last.0[..pixel_rest.len()].copy_from_slice(pixel_rest);
+    last.1[..luma_rest.len()].copy_from_slice(luma_rest);
     let mut block = [0u8; BLOCK];
-    for (pixels, luma) in rgba.chunks(BLOCK * 4).zip(luma.chunks(BLOCK)) {
-        let block = &mut block[..luma.len()];
-        for ((class, &[r, g, b, _]), &intensity) in
-            block.iter_mut().zip(pixels.as_chunks::<4>().0).zip(luma)
+    for index in 0..luma.len().div_ceil(BLOCK) {
+        let (pixels, intensities, len) = match (pixel_blocks.get(index), luma_blocks.get(index)) {
+            (Some(pixels), Some(intensities)) => (pixels, intensities, BLOCK),
+            _ => (&last.0, &last.1, luma_rest.len()),
+        };
+        for ((class, &[r, g, b, _]), &intensity) in block
+            .iter_mut()
+            .zip(pixels.as_chunks::<4>().0)
+            .zip(intensities)
         {
             *class = color_class(r, g, b, intensity);
         }
-        for &class in &*block {
+        for &class in &block[..len] {
             classes[usize::from(class)] += 1;
         }
     }
 }
 
 /// The class of a pixel in [`ColorCounts`]. The same as [`hsv_of`] and the
-/// checks of `colorhash`, without branches.
+/// checks of `colorhash`, with integers and without branches.
+///
+/// imagehash compares `trunc(h * 255)` and `trunc(s * 255)` of the HSV
+/// conversion of Pillow with integer bounds. For a value `v` that is not
+/// negative, `trunc(v) >= n` is `v >= n`. The exact saturation is
+/// `cr / maxc`, and the exact hue is `n / (6 * cr)`. When an exact value
+/// is not equal to a bound, it differs from the bound by at least
+/// `1 / (6 * 255 * 255)`. This is much more than the rounding errors of
+/// the `float` and `double` arithmetic of Pillow, so the comparison of the
+/// exact value gives the same result. When an exact value is equal to a
+/// bound, the value of Pillow is not less than the bound. The comparisons
+/// here multiply both sides by the denominators. The test
+/// `color_class_matches_the_reference_for_every_color` checks every color.
 #[inline(always)]
 fn color_class(r: u8, g: u8, b: u8, intensity: u8) -> u8 {
+    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
     let maxc = r.max(g).max(b);
-    let minc = r.min(g).min(b);
-    let cr = f32::from(maxc - minc);
-    // For a gray pixel, `cr` is 0 and the values below are not used.
-    let s = cr / f32::from(maxc);
-    let rc = f32::from(maxc - r) / cr;
-    let gc = f32::from(maxc - g) / cr;
-    let bc = f32::from(maxc - b) / cr;
-    let h_r = bc - gc;
-    let h_g = (2.0 + f64::from(rc) - f64::from(bc)) as f32;
-    let h_b = (4.0 + f64::from(gc) - f64::from(rc)) as f32;
-    let h = if r == maxc {
-        h_r
+    let cr = maxc - r.min(g).min(b);
+    // `h * 6 * cr`, with `h` from 0 to 1 as in `rgb2hsv_row`.
+    let n = if r == maxc {
+        if g >= b { g - b } else { 6 * cr + g - b }
     } else if g == maxc {
-        h_g
+        2 * cr + b - r
     } else {
-        h_b
+        4 * cr + r - g
     };
-    // `(h / 6.0 + 1.0) % 1.0`. The value is from 5/6 to 11/6, and `x - 1.0`
-    // is exact for `x` from 1 to 2, so the result is the same as `fmod`,
-    // which is slow.
-    let x = f64::from(h) / 6.0 + 1.0;
-    let h = (if x >= 1.0 { x - 1.0 } else { x }) as f32;
-    // imagehash compares `trunc(h * 255)` and `trunc(s * 255)` with integer
-    // bounds. For a color pixel, `h * 255` and `s * 255` are from 0 to 255,
-    // and for a value `v` that is not negative, `trunc(v) > n` is
-    // `v >= n + 1` and `trunc(v) < n` is `v < n`. Compare the floats: the
-    // compiler does not vectorize the saturating conversion of `as i32`.
-    let h = f64::from(h) * 255.0;
-    let s = f64::from(s) * 255.0;
-    let bin = u8::from(h >= 43.0)
-        + u8::from(h >= 85.0)
-        + u8::from(h >= 128.0)
-        + u8::from(h >= 170.0)
-        + u8::from(h >= 213.0);
-    let class = if s < f64::from(256 * 2 / 3) {
+    // `h * 255 >= bound` for the bounds of the 6 hue bins.
+    let at_least = |bound: i32| u8::from(255 * n >= 6 * cr * bound);
+    let bin = at_least(43) + at_least(85) + at_least(128) + at_least(170) + at_least(213);
+    // `s * 255 < 170` and `s * 255 >= 171`.
+    let class = if 3 * cr < 2 * maxc {
         CLASS_FAINT as u8 + bin
-    } else if s >= f64::from(256 * 2 / 3 + 1) {
+    } else if 255 * cr >= 171 * maxc {
         CLASS_BRIGHT as u8 + bin
     } else {
         CLASS_NONE as u8
     };
-    // A gray pixel has a saturation of 0. Its `s` here is 0 or NaN.
-    let class = if minc == maxc || s < f64::from(256 / 3) {
+    // A gray pixel has a saturation of 0. Otherwise, `s * 255 < 85`.
+    let class = if cr == 0 || 3 * cr < maxc {
         CLASS_GRAY as u8
     } else {
         class
@@ -827,7 +835,9 @@ impl ColorCounts {
             faint: [0; 6],
             bright: [0; 6],
         };
-        let mut classes = [0u64; CLASSES];
+        // One count for each value of a byte, so that counting a class
+        // needs no bounds check.
+        let mut classes = [0u64; 256];
         dispatch!(Level::new(), simd => count_classes(simd, image.data(), luma, &mut classes));
         counts.black = classes[CLASS_BLACK];
         counts.gray = classes[CLASS_GRAY];
