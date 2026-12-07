@@ -26,7 +26,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 /// A format identified by `detect`.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct DetectedFormat {
     /// The stable lowercase identifier of the format, for example `"png"`.
     pub format: String,
@@ -132,6 +132,8 @@ fn dimensions_object(env: &Env, dimensions: anyfiles_image::Dimensions) -> Resul
 
 /// Makes a JavaScript `Error` with a `code` property, and the `format`,
 /// `input`, `expected`, and `actual` properties when they apply.
+#[cold]
+#[inline(never)]
 fn to_js_error(env: &Env, error: BindingError) -> Error {
     let build = || -> Result<Error> {
         let (code, message) = match &error {
@@ -164,6 +166,8 @@ fn sync_result<T>(env: &Env, result: BindingResult<T>) -> Result<T> {
 /// Makes a JavaScript `Error` for an I/O error on the file at `path`. The
 /// `code` is the Node.js errno name, for example `ENOENT`, or `ERR_IO` when
 /// the error has no such name.
+#[cold]
+#[inline(never)]
 fn io_error(env: &Env, error: io::Error, path: &str) -> Error {
     let build = || -> Result<Error> {
         let code = errno_name(&error);
@@ -191,6 +195,7 @@ fn parse_format(name: &str) -> BindingResult<ImageFormat> {
         .ok_or_else(|| argument(format!("unknown image format \"{name}\"")))
 }
 
+#[inline(never)]
 fn parse_formats(names: Option<Vec<String>>) -> BindingResult<Option<Vec<ImageFormat>>> {
     names
         .map(|names| names.iter().map(|name| parse_format(name)).collect())
@@ -239,6 +244,7 @@ fn find_name(
     }
 }
 
+#[inline(never)]
 fn parse_color(option: &str, value: Option<Vec<f64>>) -> BindingResult<Option<[u8; 3]>> {
     let Some(value) = value else {
         return Ok(None);
@@ -309,6 +315,7 @@ pub struct DecodeOptions {
 }
 
 impl DecodeOptions {
+    #[inline(never)]
     fn to_core(options: Option<Self>) -> BindingResult<anyfiles_image::DecodeOptions> {
         let mut core = anyfiles_image::DecodeOptions::default();
         let Some(options) = options else {
@@ -318,7 +325,8 @@ impl DecodeOptions {
         if let Some(max_pixels) = options.max_pixels {
             if max_pixels.fract() != 0.0 || max_pixels < 1.0 {
                 return Err(argument(format!(
-                    "maxPixels must be a positive integer, not {max_pixels}"
+                    "maxPixels must be a positive integer, not {}",
+                    format_f64(max_pixels)
                 )));
             }
             core.max_pixels = max_pixels as u64;
@@ -384,6 +392,7 @@ fn reject_options(format: ImageFormat, options: &[(&str, bool)]) -> BindingResul
 }
 
 impl EncodeOptions {
+    #[inline(never)]
     fn into_core(self) -> BindingResult<anyfiles_image::EncodeOptions> {
         match parse_format(&self.format)? {
             ImageFormat::Png => {
@@ -552,7 +561,7 @@ impl RawImageHandle {
 }
 
 /// A raw image that a function returns.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct RawImage {
     /// The width in pixels.
     pub width: u32,
@@ -568,11 +577,13 @@ pub struct RawImage {
 /// Rust memory (an external buffer) cannot be transferred to a worker, and V8
 /// does not count its memory, so a loop of synchronous calls kept the memory
 /// until the event loop ran.
+#[inline(never)]
 fn js_buffer(env: &Env, data: &[u8]) -> Result<Buffer> {
     BufferSlice::copy_from(env, data)?.into_buffer(env)
 }
 
 impl RawImage {
+    #[inline(never)]
     fn from_core(env: &Env, image: &anyfiles_image::RawImage) -> Result<Self> {
         Ok(Self {
             width: image.width(),
@@ -585,7 +596,7 @@ impl RawImage {
 
 /// The header and the metadata of an encoded image. The object has only the
 /// format-specific fields of its format.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct ImageInfo {
     /// The format of the file.
     pub format: String,
@@ -653,7 +664,7 @@ impl From<anyfiles_image::ImageInfo> for ImageInfo {
 }
 
 /// A decoded image and the metadata of its file.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct DecodedImage {
     /// The width in pixels, after the orientation is applied.
     pub width: u32,
@@ -668,6 +679,7 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
+    #[inline(never)]
     fn from_core(env: &Env, decoded: anyfiles_image::DecodedImage) -> Result<Self> {
         let image = RawImage::from_core(env, &decoded.image)?;
         Ok(Self {
@@ -681,7 +693,7 @@ impl DecodedImage {
 }
 
 /// The operations that are available for a format.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct FormatSupport {
     /// The format.
     pub format: String,
@@ -1035,11 +1047,13 @@ impl Task for JobTask {
 }
 
 /// Runs `job` on the thread pool.
+#[inline(never)]
 fn spawn(job: Job) -> AsyncTask<PanicSafe> {
     async_task(JobTask { job })
 }
 
 /// Starts `job` on the thread pool, or throws its error.
+#[inline(never)]
 fn start_job(env: &Env, job: BindingResult<Job>) -> Result<AsyncTask<PanicSafe>> {
     Ok(spawn(sync_result(env, job)?.into_owned()))
 }
@@ -1220,7 +1234,7 @@ impl InputHandle {
 }
 
 /// A rectangle in pixels.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct Rect {
     /// The left edge.
     pub x: u32,
@@ -1233,7 +1247,7 @@ pub struct Rect {
 }
 
 /// The result of `compareImages`.
-#[napi(object, use_nullable = true)]
+#[napi(object, object_from_js = false, use_nullable = true)]
 pub struct CompareResult {
     /// The width of the images.
     pub width: u32,
@@ -1258,6 +1272,7 @@ pub struct CompareResult {
 }
 
 impl CompareResult {
+    #[inline(never)]
     fn from_core(env: &Env, output: anyfiles_image::compare::CompareImagesResult) -> Result<Self> {
         let result = output.result;
         Ok(Self {
@@ -1369,7 +1384,7 @@ pub struct SsimOptions {
 }
 
 /// The result of `ssim`.
-#[napi(object, use_nullable = true)]
+#[napi(object, object_from_js = false, use_nullable = true)]
 pub struct SsimResult {
     /// The mean SSIM, from -1 to 1. Images with identical luma give 1.
     pub ssim: f64,
@@ -1378,6 +1393,7 @@ pub struct SsimResult {
 }
 
 impl SsimResult {
+    #[inline(never)]
     fn from_core(env: &Env, result: anyfiles_image::ssim::SsimResult) -> Result<Self> {
         Ok(Self {
             ssim: result.ssim,
@@ -1469,6 +1485,7 @@ impl From<anyfiles_image::Rect> for Rect {
 }
 
 /// Parses `output`: 'raw', encode options, or null for 'raw'.
+#[inline(never)]
 fn parse_output(value: Option<Either<String, EncodeOptions>>) -> BindingResult<ImageOutput> {
     match value {
         None => Ok(ImageOutput::Raw),
@@ -1496,12 +1513,70 @@ fn integer_error(option: &str, value: f64, min: u32, max: u32) -> BindingError {
     argument(integer_message(option, value, min, max))
 }
 
+/// Formats a floating-point value for an error message without linking
+/// `core::fmt::float`.
+#[cold]
+#[inline(never)]
+fn format_f64(value: f64) -> String {
+    use std::fmt::Write;
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    if value.is_infinite() {
+        return format!("{sign}inf");
+    }
+    let abs = value.abs();
+    if abs == 0.0 {
+        return format!("{sign}0");
+    }
+    if abs.fract() == 0.0 && abs < ((1u64 << 53) as f64) {
+        return format!("{sign}{}", abs as u64);
+    }
+    let mut out = String::from(sign);
+    let (mantissa, exp) = if (1e-4..1e9).contains(&abs) {
+        (abs, None)
+    } else {
+        let mut m = abs;
+        let mut e = 0i32;
+        while m >= 10.0 {
+            m /= 10.0;
+            e += 1;
+        }
+        while m < 1.0 {
+            m *= 10.0;
+            e -= 1;
+        }
+        (m, Some(e))
+    };
+    const SCALE: u64 = 1_000_000_000;
+    let scaled = (mantissa * SCALE as f64).round() as u64;
+    let int_part = scaled / SCALE;
+    let mut frac = scaled % SCALE;
+    let _ = write!(out, "{int_part}");
+    if frac != 0 {
+        let mut digits = 9usize;
+        while frac.is_multiple_of(10) {
+            frac /= 10;
+            digits -= 1;
+        }
+        let _ = write!(out, ".{frac:0digits$}");
+    }
+    if let Some(e) = exp {
+        let _ = write!(out, "e{e}");
+    }
+    out
+}
+
 /// The message of an integer option that is not an integer from `min` to
 /// `max`. Only the error paths format the `f64` value.
 #[cold]
 #[inline(never)]
 fn integer_message(option: &str, value: f64, min: u32, max: u32) -> String {
-    format!("{option} must be an integer from {min} to {max}, not {value}")
+    format!(
+        "{option} must be an integer from {min} to {max}, not {}",
+        format_f64(value)
+    )
 }
 
 /// An image that `resize` or `crop` returns: a raw image, or an encoded file
@@ -1801,6 +1876,7 @@ pub struct HashSpec {
 }
 
 impl HashSpec {
+    #[inline(never)]
     fn into_core(self) -> BindingResult<HashOptions> {
         let algorithm = parse_name(
             "algorithm",
@@ -1857,7 +1933,7 @@ pub struct HashImageOptions {
 }
 
 /// A perceptual hash.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 pub struct ImageHash {
     /// The algorithm that made the hash.
     pub algorithm: String,

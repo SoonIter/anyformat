@@ -270,17 +270,72 @@ fn check_ignore_mask(options: &CompareOptions<'_>, pixels: u64) -> Result<(), Im
     Ok(())
 }
 
+/// Formats a floating-point value for an invalid-argument error message
+/// without linking `core::fmt::float`.
+#[cold]
+#[inline(never)]
+fn format_f64(value: f64) -> String {
+    use std::fmt::Write;
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    if value.is_infinite() {
+        return format!("{sign}inf");
+    }
+    let abs = value.abs();
+    if abs == 0.0 {
+        return format!("{sign}0");
+    }
+    if abs.fract() == 0.0 && abs < ((1u64 << 53) as f64) {
+        return format!("{sign}{}", abs as u64);
+    }
+    let mut out = String::from(sign);
+    let (mantissa, exp) = if (1e-4..1e9).contains(&abs) {
+        (abs, None)
+    } else {
+        let mut m = abs;
+        let mut e = 0i32;
+        while m >= 10.0 {
+            m /= 10.0;
+            e += 1;
+        }
+        while m < 1.0 {
+            m *= 10.0;
+            e -= 1;
+        }
+        (m, Some(e))
+    };
+    const SCALE: u64 = 1_000_000_000;
+    let scaled = (mantissa * SCALE as f64).round() as u64;
+    let int_part = scaled / SCALE;
+    let mut frac = scaled % SCALE;
+    let _ = write!(out, "{int_part}");
+    if frac != 0 {
+        let mut digits = 9usize;
+        while frac.is_multiple_of(10) {
+            frac /= 10;
+            digits -= 1;
+        }
+        let _ = write!(out, ".{frac:0digits$}");
+    }
+    if let Some(e) = exp {
+        let _ = write!(out, "e{e}");
+    }
+    out
+}
+
 fn validate_options(options: &CompareOptions<'_>) -> Result<(), ImageError> {
     if !(0.0..=1.0).contains(&options.threshold) {
         return Err(ImageError::invalid_argument(format!(
             "threshold must be from 0 to 1, not {}",
-            options.threshold
+            format_f64(options.threshold)
         )));
     }
     if !(0.0..=1.0).contains(&options.alpha) {
         return Err(ImageError::invalid_argument(format!(
             "alpha must be from 0 to 1, not {}",
-            options.alpha
+            format_f64(options.alpha)
         )));
     }
     if options.window_size == Some(0) {
@@ -315,16 +370,52 @@ fn compare_in_bands(
     band_rows: usize,
 ) -> Result<CompareResult, ImageError> {
     validate(a, b, output.as_deref(), options)?;
-    match options.algorithm {
-        Algorithm::Pixelmatch8 => run(a, b, output, options, band_rows, || {
-            pixelmatch8::Pixelmatch8::new(options)
-        }),
-        Algorithm::Pixelmatch7 => run(a, b, output, options, band_rows, || {
-            pixelmatch7::Pixelmatch7::new(options)
-        }),
-        Algorithm::Pixelmatch6 => run(a, b, output, options, band_rows, || {
-            pixelmatch6::Pixelmatch6::new(options)
-        }),
+    run(a, b, output, options, band_rows)
+}
+
+/// Concrete dispatch enum over the three pixelmatch metrics so `run`,
+/// `run_band`, `antialiased`, and the rayon band pipeline are compiled once
+/// instead of three times.
+enum ActiveMetric {
+    Pixelmatch8(Box<pixelmatch8::Pixelmatch8>),
+    Pixelmatch7(pixelmatch7::Pixelmatch7),
+    Pixelmatch6(pixelmatch6::Pixelmatch6),
+}
+
+impl ActiveMetric {
+    fn new(options: &CompareOptions<'_>) -> Self {
+        match options.algorithm {
+            Algorithm::Pixelmatch8 => {
+                Self::Pixelmatch8(Box::new(pixelmatch8::Pixelmatch8::new(options)))
+            }
+            Algorithm::Pixelmatch7 => Self::Pixelmatch7(pixelmatch7::Pixelmatch7::new(options)),
+            Algorithm::Pixelmatch6 => Self::Pixelmatch6(pixelmatch6::Pixelmatch6::new(options)),
+        }
+    }
+
+    #[inline]
+    fn within_threshold(&self, p1: [u8; 4], p2: [u8; 4]) -> bool {
+        match self {
+            Self::Pixelmatch8(m) => m.within_threshold(p1, p2),
+            Self::Pixelmatch7(m) => m.within_threshold(p1, p2),
+            Self::Pixelmatch6(m) => m.within_threshold(p1, p2),
+        }
+    }
+
+    fn delta(&mut self, img1: &[u8], img2: &[u8], pos: usize) -> i8 {
+        match self {
+            Self::Pixelmatch8(m) => m.delta(img1, img2, pos),
+            Self::Pixelmatch7(m) => m.delta(img1, img2, pos),
+            Self::Pixelmatch6(m) => m.delta(img1, img2, pos),
+        }
+    }
+
+    fn brightness(&self, img: &[u8], center: usize, neighbor: usize) -> f64 {
+        match self {
+            Self::Pixelmatch8(m) => m.brightness(img, center, neighbor),
+            Self::Pixelmatch7(m) => m.brightness(img, center, neighbor),
+            Self::Pixelmatch6(m) => m.brightness(img, center, neighbor),
+        }
     }
 }
 
@@ -332,17 +423,46 @@ fn draw(output: &mut [u8], pos: usize, [r, g, b]: [u8; 3]) {
     output[pos..pos + 4].copy_from_slice(&[r, g, b, 255]);
 }
 
-/// Draws the gray background of one row.
-fn draw_gray_row<M: Metric>(level: Level, output: &mut [u8], row: &[u8], alpha: f64) {
-    dispatch!(level, simd => draw_gray_row_with::<_, M>(simd, output, row, alpha));
+/// Draws the gray background of one row. Pixelmatch 7 and 8 use the exact
+/// same gray formula, so only two SIMD loops are compiled.
+fn draw_gray_row(level: Level, algorithm: Algorithm, output: &mut [u8], row: &[u8], alpha: f64) {
+    match algorithm {
+        Algorithm::Pixelmatch6 => {
+            dispatch!(level, simd => draw_gray_row_with::<_, pixelmatch6::Pixelmatch6>(simd, output, row, alpha));
+        }
+        Algorithm::Pixelmatch7 | Algorithm::Pixelmatch8 => {
+            dispatch!(level, simd => draw_gray_row_with::<_, pixelmatch7::Pixelmatch7>(simd, output, row, alpha));
+        }
+    }
 }
 
-/// Finds the first [`SKIP_BLOCK`]-pixel block in `row1[offset..]` and
-/// `row2[offset..]` that cannot be skipped as identical or within threshold.
-/// Returns the pixel offset of that block, or `blocks_len` when all full
-/// blocks are skipped.
+/// Finds the first [`SKIP_BLOCK`]-pixel block in `row1[start_block..]` and
+/// `row2[start_block..]` that cannot be skipped as identical or within
+/// threshold. Pixelmatch 6 and 7 share the YIQ block filter.
+fn next_active_block(
+    level: Level,
+    metric: &ActiveMetric,
+    row1: &[[u8; 4]],
+    row2: &[[u8; 4]],
+    start_block: usize,
+) -> usize {
+    match metric {
+        ActiveMetric::Pixelmatch8(m) => {
+            dispatch!(level, simd => next_active_block_with(simd, m.as_ref(), row1, row2, start_block))
+        }
+        ActiveMetric::Pixelmatch7(m) => {
+            let bound = m.reject_bound();
+            dispatch!(level, simd => next_active_block_yiq(simd, bound, row1, row2, start_block))
+        }
+        ActiveMetric::Pixelmatch6(m) => {
+            let bound = m.reject_bound();
+            dispatch!(level, simd => next_active_block_yiq(simd, bound, row1, row2, start_block))
+        }
+    }
+}
+
 #[inline(always)]
-fn next_active_block<S: Simd, M: Metric>(
+fn next_active_block_with<S: Simd, M: Metric>(
     _simd: S,
     metric: &M,
     row1: &[[u8; 4]],
@@ -353,6 +473,24 @@ fn next_active_block<S: Simd, M: Metric>(
     let blocks2 = row2.as_chunks::<SKIP_BLOCK>().0;
     for index in start_block..blocks1.len() {
         if !metric.block_within_threshold(&blocks1[index], &blocks2[index]) {
+            return index;
+        }
+    }
+    blocks1.len()
+}
+
+#[inline(always)]
+fn next_active_block_yiq<S: Simd>(
+    _simd: S,
+    bound: u32,
+    row1: &[[u8; 4]],
+    row2: &[[u8; 4]],
+    start_block: usize,
+) -> usize {
+    let blocks1 = row1.as_chunks::<SKIP_BLOCK>().0;
+    let blocks2 = row2.as_chunks::<SKIP_BLOCK>().0;
+    for index in start_block..blocks1.len() {
+        if !yiq_block_within(&blocks1[index], &blocks2[index], bound) {
             return index;
         }
     }
@@ -417,13 +555,12 @@ struct Shared<'a> {
     options: &'a CompareOptions<'a>,
 }
 
-fn run<M: Metric + Send>(
+fn run(
     a: RawImageRef<'_>,
     b: RawImageRef<'_>,
     output: Option<&mut [u8]>,
     options: &CompareOptions<'_>,
     band_rows: usize,
-    new_metric: impl Fn() -> M + Sync + Send,
 ) -> Result<CompareResult, ImageError> {
     let width = a.width() as usize;
     let height = a.height() as usize;
@@ -461,10 +598,13 @@ fn run<M: Metric + Send>(
     let results: Vec<BandResult> = if bands.len() > 1 {
         bands
             .into_par_iter()
-            .map_init(&new_metric, |metric, band| run_band(&shared, metric, band))
+            .map_init(
+                || ActiveMetric::new(options),
+                |metric, band| run_band(&shared, metric, band),
+            )
             .collect()
     } else {
-        let mut metric = new_metric();
+        let mut metric = ActiveMetric::new(options);
         bands
             .into_iter()
             .map(|band| run_band(&shared, &mut metric, band))
@@ -512,7 +652,7 @@ fn run<M: Metric + Send>(
     Ok(result)
 }
 
-fn run_band<M: Metric>(shared: &Shared<'_>, metric: &mut M, band: Band<'_>) -> BandResult {
+fn run_band(shared: &Shared<'_>, metric: &mut ActiveMetric, band: Band<'_>) -> BandResult {
     let Shared {
         img1,
         img2,
@@ -545,8 +685,9 @@ fn run_band<M: Metric>(shared: &Shared<'_>, metric: &mut M, band: Band<'_>) -> B
         if let Some(output) = output.as_deref_mut()
             && !options.diff_mask
         {
-            draw_gray_row::<M>(
+            draw_gray_row(
                 level,
+                options.algorithm,
                 &mut output[local * 4..local * 4 + row_bytes],
                 &img1[start * 4..start * 4 + row_bytes],
                 options.alpha,
@@ -561,8 +702,7 @@ fn run_band<M: Metric>(shared: &Shared<'_>, metric: &mut M, band: Band<'_>) -> B
         let block_count = width / SKIP_BLOCK;
         let mut block = 0;
         loop {
-            let active =
-                dispatch!(level, simd => next_active_block(simd, &*metric, row1, row2, block));
+            let active = next_active_block(level, metric, row1, row2, block);
             let (x_start, x_end) = if active < block_count {
                 block = active + 1;
                 (active * SKIP_BLOCK, (active + 1) * SKIP_BLOCK)
@@ -648,7 +788,7 @@ fn max_window_count(
             band_total +=
                 dispatch!(level, simd => update_window_cols(simd, &mut col_sum, entering, leaving));
         } else {
-            band_total += dispatch!(level, simd => add_window_cols(simd, &mut col_sum, entering));
+            band_total += add_window_cols(&mut col_sum, entering);
             if y + 1 < n {
                 continue;
             }
@@ -669,8 +809,8 @@ fn max_window_count(
 }
 
 /// Adds an entering row of mask bits to `col_sum` and returns the row sum.
-#[inline(always)]
-fn add_window_cols<S: Simd>(_simd: S, col_sum: &mut [u16], entering: &[u8]) -> i64 {
+/// Runs only for the first `window_size` rows, so kept outside `dispatch!`.
+fn add_window_cols(col_sum: &mut [u16], entering: &[u8]) -> i64 {
     let mut delta = 0i64;
     for (sum, &e) in col_sum.iter_mut().zip(entering) {
         let bit = e & 1;
@@ -701,8 +841,8 @@ fn update_window_cols<S: Simd>(
 /// Checks if a pixel is likely a part of anti-aliasing, based on
 /// "Anti-aliased Pixel and Intensity Slope Detector" by V. Vysniauskas, 2009.
 #[allow(clippy::too_many_arguments)]
-fn antialiased<M: Metric>(
-    metric: &M,
+fn antialiased(
+    metric: &ActiveMetric,
     img: &[u8],
     x1: usize,
     y1: usize,
@@ -928,6 +1068,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn formats_floats_for_errors() {
+        assert_eq!(format_f64(f64::NAN), "NaN");
+        assert_eq!(format_f64(f64::INFINITY), "inf");
+        assert_eq!(format_f64(f64::NEG_INFINITY), "-inf");
+        assert_eq!(format_f64(0.0), "0");
+        assert_eq!(format_f64(-0.0), "-0");
+        assert_eq!(format_f64(-1.0), "-1");
+        assert_eq!(format_f64(257.0), "257");
+        assert_eq!(format_f64(-0.1), "-0.1");
+        assert_eq!(format_f64(1.5), "1.5");
+        assert_eq!(format_f64(1.0001), "1.0001");
+        assert_eq!(format_f64(1e20), "1e20");
+        assert_eq!(format_f64(-2.5e-8), "-2.5e-8");
     }
 
     #[test]

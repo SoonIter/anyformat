@@ -123,39 +123,23 @@ pub fn ssim(a: RawImageRef<'_>, b: RawImageRef<'_>, map: bool) -> Result<SsimRes
         None
     };
     // The sum of the SSIM values of each row that is in the mean.
-    let row_sums: Vec<f64> = match (map.as_mut(), parallel) {
-        (Some(map), true) => map
-            .data_mut()
-            .par_chunks_mut(width * 4)
-            .enumerate()
+    let mut map_rows = map.as_mut().map(|m| m.data_mut().chunks_mut(width * 4));
+    let jobs: Vec<(usize, Option<&mut [u8]>)> = (0..height)
+        .map(|y| (y, map_rows.as_mut().and_then(Iterator::next)))
+        .collect();
+    let row_sums: Vec<f64> = if parallel {
+        jobs.into_par_iter()
             .with_min_len(rows_per_job)
             .map_init(
                 || Scratch::new(width),
-                |scratch, (y, out)| filter.row(y, scratch, Some(out)),
+                |scratch, (y, out)| filter.row(y, scratch, out),
             )
-            .collect(),
-        (Some(map), false) => {
-            let mut scratch = Scratch::new(width);
-            map.data_mut()
-                .chunks_mut(width * 4)
-                .enumerate()
-                .map(|(y, out)| filter.row(y, &mut scratch, Some(out)))
-                .collect()
-        }
-        (None, true) => (0..height)
-            .into_par_iter()
-            .with_min_len(rows_per_job)
-            .map_init(
-                || Scratch::new(width),
-                |scratch, y| filter.row(y, scratch, None),
-            )
-            .collect(),
-        (None, false) => {
-            let mut scratch = Scratch::new(width);
-            (0..height)
-                .map(|y| filter.row(y, &mut scratch, None))
-                .collect()
-        }
+            .collect()
+    } else {
+        let mut scratch = Scratch::new(width);
+        jobs.into_iter()
+            .map(|(y, out)| filter.row(y, &mut scratch, out))
+            .collect()
     };
 
     // Add the rows in order, so that the result does not depend on the
@@ -265,11 +249,11 @@ fn reflect(index: isize, len: usize) -> usize {
 
 /// The scratch buffers of one row.
 struct Scratch {
-    /// The vertically filtered values: the means of `a`, `b`, `a²`, `b²`,
-    /// and `a * b` along the columns.
-    columns: [Vec<f64>; 5],
-    /// The filtered values of `columns` along the row.
-    filtered: [Vec<f64>; 5],
+    /// The 5 vertically filtered rows (the means of `a`, `b`, `a²`, `b²`,
+    /// and `a * b` along the columns), stored back to back (`5 * width`).
+    columns: Vec<f64>,
+    /// The 5 horizontally filtered rows, stored back to back (`5 * width`).
+    filtered: Vec<f64>,
     /// The SSIM of each pixel of the row.
     ssim: Vec<f64>,
 }
@@ -277,8 +261,8 @@ struct Scratch {
 impl Scratch {
     fn new(width: usize) -> Self {
         Self {
-            columns: std::array::from_fn(|_| vec![0.0; width]),
-            filtered: std::array::from_fn(|_| vec![0.0; width]),
+            columns: vec![0.0; 5 * width],
+            filtered: vec![0.0; 5 * width],
             ssim: vec![0.0; width],
         }
     }
@@ -330,14 +314,11 @@ impl Filter<'_> {
         };
 
         // Filter the columns.
-        let [ca, cb, caa, cbb, cab] = &mut scratch.columns;
-        let (ca, cb, caa, cbb, cab) = (
-            &mut ca[..width],
-            &mut cb[..width],
-            &mut caa[..width],
-            &mut cbb[..width],
-            &mut cab[..width],
-        );
+        let (ca, rest) = scratch.columns.split_at_mut(width);
+        let (cb, rest) = rest.split_at_mut(width);
+        let (caa, rest) = rest.split_at_mut(width);
+        let (cbb, cab) = rest.split_at_mut(width);
+        let cab = &mut cab[..width];
         let (a0, b0) = row(0);
         filter_center_row(a0, b0, w[0], ca, cb, caa, cbb, cab);
         for j in (1..=RADIUS).rev() {
@@ -346,24 +327,24 @@ impl Filter<'_> {
             add_row_pair([a1, b1, a2, b2], w[j], ca, cb, caa, cbb, cab);
         }
 
-        // Filter the rows.
-        for (values, filtered) in scratch.columns.iter().zip(&mut scratch.filtered) {
-            let (values, filtered) = (&values[..width], &mut filtered[..width]);
+        // Filter the rows. Iterating via `chunks_exact` keeps the compiler
+        // from unrolling `filter_inner` five times for each SIMD level.
+        for (values, filtered) in scratch
+            .columns
+            .chunks_exact(width)
+            .zip(scratch.filtered.chunks_exact_mut(width))
+        {
             filter_inner(values, filtered, &w);
             filter_edges(values, filtered, &w);
         }
 
         // Calculate the SSIM of each pixel.
-        let [ux, uy, xx, yy, xy] = &scratch.filtered;
+        let (ux, rest) = scratch.filtered.split_at(width);
+        let (uy, rest) = rest.split_at(width);
+        let (xx, rest) = rest.split_at(width);
+        let (yy, xy) = rest.split_at(width);
         let ssim = &mut scratch.ssim[..width];
-        ssim_of_means(
-            &ux[..width],
-            &uy[..width],
-            &xx[..width],
-            &yy[..width],
-            &xy[..width],
-            ssim,
-        );
+        ssim_of_means(ux, uy, xx, yy, &xy[..width], ssim);
         if let Some(out) = out {
             write_map(ssim, out);
         }
@@ -456,20 +437,16 @@ fn add_row_pair(
 /// each edge. These pixels do not reflect, so the loop has no branches.
 #[inline(always)]
 fn filter_inner(values: &[f64], filtered: &mut [f64], w: &[f64; RADIUS + 1]) {
-    let width = values.len();
-    let inner = RADIUS..width - RADIUS;
-    for (out, &value) in filtered[inner.clone()]
-        .iter_mut()
-        .zip(&values[inner.clone()])
-    {
-        *out = value * w[0];
-    }
-    for j in (1..=RADIUS).rev() {
-        let left = &values[RADIUS - j..width - RADIUS - j];
-        let right = &values[RADIUS + j..width - RADIUS + j];
-        for ((out, &left), &right) in filtered[inner.clone()].iter_mut().zip(left).zip(right) {
-            *out += (left + right) * w[j];
-        }
+    let inner_len = values.len() - 2 * RADIUS;
+    let dst = &mut filtered[RADIUS..RADIUS + inner_len];
+    for (out, win) in dst.iter_mut().zip(values.array_windows::<WINDOW>()) {
+        let mut sum = win[RADIUS] * w[0];
+        sum += (win[0] + win[10]) * w[5];
+        sum += (win[1] + win[9]) * w[4];
+        sum += (win[2] + win[8]) * w[3];
+        sum += (win[3] + win[7]) * w[2];
+        sum += (win[4] + win[6]) * w[1];
+        *out = sum;
     }
 }
 
